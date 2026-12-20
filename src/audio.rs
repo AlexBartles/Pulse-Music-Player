@@ -23,6 +23,7 @@ impl Audio {
     }
     pub fn stop(&mut self) { self.sink.take(); self.duration = 0.0; }
     pub fn toggle(&self) { if let Some(s) = &self.sink { if s.is_paused() { s.play(); } else { s.pause(); } } }
+    pub fn pause(&self) { if let Some(s) = &self.sink { s.pause(); } }
     pub fn loaded(&self) -> bool { self.sink.is_some() }
     pub fn playing(&self) -> bool { self.sink.as_ref().is_some_and(|s| !s.is_paused() && !s.empty()) }
     pub fn ended(&self) -> bool { self.sink.as_ref().is_some_and(|s| s.empty()) }

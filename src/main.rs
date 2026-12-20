@@ -6,7 +6,7 @@ use audio::Audio;
 use library::Track;
 use eframe::egui::{self, Color32, RichText, Vec2, TextureHandle};
 use serde::{Deserialize, Serialize};
-use std::{collections::{HashSet, HashMap, VecDeque}, path::PathBuf, sync::mpsc::{self, Receiver, TryRecvError}, time::Duration};
+use std::{collections::{HashSet, HashMap, VecDeque}, path::PathBuf, sync::mpsc::{self, Receiver, TryRecvError}, time::{Duration, Instant}};
 
 const MUTED: Color32 = Color32::from_rgb(202, 196, 208);
 const SURFACE: Color32 = Color32::from_rgb(20, 18, 24);
@@ -31,17 +31,24 @@ impl Sort {
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Default)]
 enum Repeat { #[default] Off, All, One }
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Default)]
+enum Theme { #[default] Dark, Light, System }
+impl Theme {
+    fn light(self, ctx: &egui::Context) -> bool {
+        match self { Self::Dark => false, Self::Light => true, Self::System => ctx.input(|i| i.raw.system_theme == Some(egui::Theme::Light)) }
+    }
+}
 #[derive(Serialize, Deserialize)]
 struct Playlist { name: String, tracks: Vec<PathBuf> }
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
-struct Settings { playlists: Vec<Playlist>, favourites: HashSet<PathBuf>, dynamic_accent: bool, tracks: Vec<Track>, volume: f32, shuffle: bool, repeat: Repeat, accent: Accent, sort: Sort, descending: bool }
-impl Default for Settings { fn default() -> Self { Self { playlists: Vec::new(), favourites: HashSet::new(), dynamic_accent: false, tracks: Vec::new(), volume: 0.65, shuffle: false, repeat: Repeat::Off, accent: Accent::default(), sort: Sort::default(), descending: false } } }
+struct Settings { theme: Theme, restore_playback: bool, last_track: Option<PathBuf>, last_position: f32, saved_queue: VecDeque<PathBuf>, mini_on_top: bool, playlists: Vec<Playlist>, favourites: HashSet<PathBuf>, dynamic_accent: bool, tracks: Vec<Track>, volume: f32, shuffle: bool, repeat: Repeat, accent: Accent, sort: Sort, descending: bool }
+impl Default for Settings { fn default() -> Self { Self { theme: Theme::Dark, restore_playback: true, last_track: None, last_position: 0.0, saved_queue: VecDeque::new(), mini_on_top: false, playlists: Vec::new(), favourites: HashSet::new(), dynamic_accent: false, tracks: Vec::new(), volume: 0.65, shuffle: false, repeat: Repeat::Off, accent: Accent::default(), sort: Sort::default(), descending: false } } }
 fn config_path() -> PathBuf { dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("Pulse").join("library.json") }
 fn stamp(seconds: f32) -> String { let s = seconds.max(0.0) as u64; if s >= 3600 { format!("{}:{:02}:{:02}", s/3600, s/60%60, s%60) } else { format!("{}:{:02}", s/60, s%60) } }
 #[derive(PartialEq, Clone)]
 enum Page { Songs, Artists, Albums, Settings, Favourites, Playlists, Queue }
-struct Pulse {
+struct Pulse { mini: bool, normal_size: Vec2, last_checkpoint: Instant,
     queue: VecDeque<PathBuf>, playlist: Option<usize>, playlist_name: String, artwork_accent: Option<Accent>, album_covers: HashMap<PathBuf, Option<TextureHandle>>, cover_jobs: HashSet<PathBuf>, cover_tx: mpsc::Sender<(PathBuf, Option<image::RgbaImage>)>, cover_rx: Receiver<(PathBuf, Option<image::RgbaImage>)>,
     settings: Settings, audio: Audio, current: Option<usize>, selected: Option<usize>,
     cover: Option<TextureHandle>, search: String, page: Page, group: Option<String>,
@@ -51,11 +58,11 @@ struct Pulse {
 impl Pulse {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let mut settings: Settings = std::fs::read(config_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        Self::apply_style(&cc.egui_ctx, settings.accent);
+        Self::apply_style(&cc.egui_ctx, settings.accent, settings.theme.light(&cc.egui_ctx));
         settings.volume = settings.volume.clamp(0.0, 1.0);
         let known = settings.tracks.iter().map(|t| t.path.clone()).collect();
         let (cover_tx, cover_rx) = mpsc::channel();
-        let mut app = Self { queue: VecDeque::new(), playlist: None, playlist_name: String::new(), artwork_accent: None, album_covers: HashMap::new(), cover_jobs: HashSet::new(), cover_tx, cover_rx, settings, audio: Audio::new(), current: None, selected: None, cover: None, search: String::new(), page: Page::Songs, group: None, metadata: None, scan: None, pending: Vec::new(), known, status: String::new(), history: Vec::new(), seek_preview: None, dirty: false };
+        let mut app = Self { mini: false, normal_size: Vec2::new(1120.0,720.0), last_checkpoint: Instant::now(), queue: VecDeque::new(), playlist: None, playlist_name: String::new(), artwork_accent: None, album_covers: HashMap::new(), cover_jobs: HashSet::new(), cover_tx, cover_rx, settings, audio: Audio::new(), current: None, selected: None, cover: None, search: String::new(), page: Page::Songs, group: None, metadata: None, scan: None, pending: Vec::new(), known, status: String::new(), history: Vec::new(), seek_preview: None, dirty: false };
         let missing: Vec<_> = app.settings.tracks.iter().enumerate().filter(|(_, t)| !t.number_checked).map(|(i,t)| (i,t.path.clone())).collect();
         if !missing.is_empty() {
             let (tx, rx) = mpsc::channel();
@@ -67,25 +74,38 @@ impl Pulse {
             });
             app.metadata = Some(rx);
         }
+        if app.settings.restore_playback {
+            app.queue = app.settings.saved_queue.clone();
+            if let Some(i) = app.settings.last_track.as_ref().and_then(|p| app.settings.tracks.iter().position(|t| &t.path == p)) {
+                let position = app.settings.last_position;
+                app.play(i, &cc.egui_ctx, false);
+                if app.audio.loaded() {
+                    app.audio.pause();
+                    if position.is_finite() && position > 0.0 && position < app.audio.duration {
+                        if let Err(e) = app.audio.seek(position) { app.status = format!("Restore seek failed: {e}"); }
+                    }
+                }
+            }
+        }
         app.enqueue(std::env::args_os().skip(1).map(PathBuf::from).collect());
         app
     }
-    fn apply_style(ctx: &egui::Context, accent: Accent) {
+    fn apply_style(ctx: &egui::Context, accent: Accent, light: bool) {
         let mut style = (*ctx.style()).clone();
-        style.visuals = egui::Visuals::dark();
-        style.visuals.panel_fill = SURFACE;
-        style.visuals.window_fill = CONTAINER;
-        style.visuals.extreme_bg_color = HIGH;
-        style.visuals.faint_bg_color = CONTAINER;
-        style.visuals.widgets.inactive.bg_fill = HIGH;
+        style.visuals = if light { egui::Visuals::light() } else { egui::Visuals::dark() };
+        style.visuals.panel_fill = if light { Color32::from_rgb(255, 251, 255) } else { SURFACE };
+        style.visuals.window_fill = if light { Color32::from_rgb(243, 237, 247) } else { CONTAINER };
+        style.visuals.extreme_bg_color = if light { Color32::from_rgb(232, 225, 235) } else { HIGH };
+        style.visuals.faint_bg_color = style.visuals.window_fill;
+        style.visuals.widgets.inactive.bg_fill = style.visuals.extreme_bg_color;
         style.visuals.widgets.hovered.bg_fill = accent.selected();
         style.visuals.widgets.active.bg_fill = accent.selected();
         style.visuals.selection.bg_fill = accent.selected();
         style.visuals.selection.stroke.color = accent.color();
-        style.visuals.override_text_color = Some(Color32::from_rgb(230, 225, 229));
+        style.visuals.override_text_color = Some(if light { Color32::from_rgb(29, 27, 32) } else { Color32::from_rgb(230, 225, 229) });
         style.visuals.widgets.active.fg_stroke.color = accent.color();
         style.visuals.widgets.hovered.fg_stroke.color = accent.color();
-        style.visuals.widgets.inactive.fg_stroke.color = MUTED;
+        style.visuals.widgets.inactive.fg_stroke.color = if light { Color32::from_rgb(73, 69, 79) } else { MUTED };
         for w in [&mut style.visuals.widgets.noninteractive, &mut style.visuals.widgets.inactive, &mut style.visuals.widgets.hovered, &mut style.visuals.widgets.active, &mut style.visuals.widgets.open] {
             w.corner_radius = egui::CornerRadius::same(16);
             w.bg_stroke = egui::Stroke::NONE;
@@ -95,6 +115,15 @@ impl Pulse {
         ctx.set_style(style);
     }
     fn save(&mut self) {
+        if self.settings.restore_playback {
+            let track = self.current.and_then(|i| self.settings.tracks.get(i)).map(|t| t.path.clone());
+            let position = if self.audio.loaded() { self.audio.position() } else { 0.0 };
+            if self.settings.last_track != track || self.settings.last_position != position || self.settings.saved_queue != self.queue {
+                self.settings.last_track = track; self.settings.last_position = position; self.settings.saved_queue = self.queue.clone(); self.dirty = true;
+            }
+        } else if self.settings.last_track.is_some() || !self.settings.saved_queue.is_empty() || self.settings.last_position != 0.0 {
+            self.settings.last_track = None; self.settings.last_position = 0.0; self.settings.saved_queue.clear(); self.dirty = true;
+        }
         if !self.dirty { return; }
         let path = config_path();
         let result = (|| -> Result<(), Box<dyn std::error::Error>> {
@@ -145,6 +174,47 @@ impl Pulse {
         }
     }
     fn effective_accent(&self) -> Accent { if self.settings.dynamic_accent { self.artwork_accent.unwrap_or(self.settings.accent) } else { self.settings.accent } }
+    fn set_mini(&mut self, ctx: &egui::Context, mini: bool) {
+        if mini {
+            self.normal_size = ctx.input(|i| i.viewport().inner_rect.map(|r| r.size())).unwrap_or(self.normal_size);
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(360.0, 200.0)));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(420.0, 240.0)));
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(850.0, 540.0)));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(self.normal_size));
+        }
+        self.mini = mini;
+        self.update_pin(ctx);
+    }
+    fn update_pin(&self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if self.mini && self.settings.mini_on_top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal }));
+    }
+    fn mini_ui(&mut self, ctx: &egui::Context, accent: Accent) {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading("Pulse");
+                if ui.checkbox(&mut self.settings.mini_on_top, "Pin").changed() { self.update_pin(ctx); self.dirty = true; }
+                if ui.button("Full player").clicked() { self.set_mini(ctx, false); }
+            });
+            ui.horizontal(|ui| {
+                if let Some(cover) = &self.cover { ui.add(egui::Image::new((cover.id(), cover.size_vec2())).fit_to_exact_size(Vec2::splat(72.0))); }
+                ui.vertical(|ui| {
+                    if let Some(t) = self.current.and_then(|i| self.settings.tracks.get(i)) { ui.label(RichText::new(&t.title).strong()); ui.label(&t.artist); } else { ui.label("No track selected"); }
+                    ui.label(format!("{} / {}", stamp(self.audio.position()), stamp(self.audio.duration)));
+                });
+            });
+            let mut position = self.seek_preview.unwrap_or_else(|| self.audio.position());
+            let response = ui.add_enabled(self.audio.duration > 0.0, egui::Slider::new(&mut position, 0.0..=self.audio.duration.max(0.01)).show_value(false));
+            if response.changed() { self.seek_preview = Some(position); }
+            if response.drag_stopped() || (response.changed() && !response.dragged()) { if let Err(e) = self.audio.seek(position) { self.status = e; } self.seek_preview = None; }
+            ui.horizontal(|ui| {
+                if transport_icon(ui, accent, "previous", false).clicked() { self.previous(ctx); }
+                if transport_icon(ui, accent, if self.audio.playing() { "pause" } else { "play" }, true).clicked() { self.toggle(ctx); }
+                if transport_icon(ui, accent, "next", false).clicked() { self.next(ctx, false); }
+                if ui.add(egui::Slider::new(&mut self.settings.volume, 0.0..=1.0).show_value(false)).changed() { self.audio.volume(self.settings.volume); self.dirty = true; }
+            });
+        });
+    }
     fn favourite(&mut self, path: PathBuf) { if !self.settings.favourites.remove(&path) { self.settings.favourites.insert(path); } self.dirty = true; }
     fn remove_track(&mut self, index: usize) {
         let path = self.settings.tracks[index].path.clone();
@@ -209,7 +279,11 @@ impl eframe::App for Pulse {
             let texture = image.map(|img| ctx.load_texture("album-grid", egui::ColorImage::from_rgba_unmultiplied([img.width() as usize,img.height() as usize], img.as_raw()), egui::TextureOptions::LINEAR));
             self.album_covers.insert(path, texture);
         }
-        let accent = self.effective_accent(); Self::apply_style(ctx, accent);
+        let light = self.settings.theme.light(ctx);
+        let accent = self.effective_accent(); Self::apply_style(ctx, accent, light);
+        let muted = if light { Color32::from_rgb(73,69,79) } else { MUTED };
+        let high = ctx.style().visuals.extreme_bg_color;
+        let container = ctx.style().visuals.window_fill;
         self.poll_scan();
         if let Some(rx) = &self.metadata {
             match rx.try_recv() {
@@ -222,25 +296,32 @@ impl eframe::App for Pulse {
         let dropped = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect::<Vec<_>>());
         if !dropped.is_empty() { self.enqueue(dropped); }
         if !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Space)) { self.toggle(ctx); }
-        egui::TopBottomPanel::bottom("transport").frame(egui::Frame::new().fill(HIGH).inner_margin(12)).exact_height(112.0).show(ctx, |ui| {
+        if self.last_checkpoint.elapsed() >= Duration::from_secs(15) { self.save(); self.last_checkpoint = Instant::now(); }
+        if self.mini {
+            self.mini_ui(ctx, accent);
+            if self.dirty { self.save(); }
+            ctx.request_repaint_after(Duration::from_millis(150));
+            return;
+        }
+        egui::TopBottomPanel::bottom("transport").frame(egui::Frame::new().fill(high).inner_margin(12)).exact_height(112.0).show(ctx, |ui| {
             ui.add_space(5.0);
             let total = self.audio.duration;
             ui.horizontal(|ui| {
-                ui.label(RichText::new(stamp(self.seek_preview.unwrap_or_else(|| self.audio.position()))).small().color(MUTED));
+                ui.label(RichText::new(stamp(self.seek_preview.unwrap_or_else(|| self.audio.position()))).small().color(muted));
                 let mut position = self.seek_preview.unwrap_or_else(|| self.audio.position()).clamp(0.0, total.max(0.0));
                 ui.spacing_mut().slider_width = (ui.available_width() - 55.0).max(60.0);
                 let response = ui.add_enabled(total > 0.0, egui::Slider::new(&mut position, 0.0..=total.max(0.01)).show_value(false).trailing_fill(true));
                 if response.changed() { self.seek_preview = Some(position); }
                 if response.drag_stopped() || (response.changed() && !response.dragged()) { if let Err(e) = self.audio.seek(position) { self.status = format!("Seek failed: {e}"); } self.seek_preview = None; }
-                ui.label(RichText::new(stamp(total)).small().color(MUTED));
+                ui.label(RichText::new(stamp(total)).small().color(muted));
             });
             ui.horizontal(|ui| {
                 let width = ui.available_width();
                 ui.allocate_ui_with_layout(Vec2::new((width-400.0).max(120.0)/2.0, 42.0), egui::Layout::top_down(egui::Align::LEFT), |ui| {
                     if let Some(t) = self.current.and_then(|i| self.settings.tracks.get(i)) {
                         ui.add(egui::Label::new(RichText::new(&t.title).strong()).truncate());
-                        ui.add(egui::Label::new(RichText::new(&t.artist).small().color(MUTED)).truncate());
-                    } else { ui.label(RichText::new("No track selected").color(MUTED)); }
+                        ui.add(egui::Label::new(RichText::new(&t.artist).small().color(muted)).truncate());
+                    } else { ui.label(RichText::new("No track selected").color(muted)); }
                 });
                 if transport_icon(ui, accent, "shuffle", self.settings.shuffle).on_hover_text("Shuffle").clicked() { self.settings.shuffle = !self.settings.shuffle; self.dirty = true; }
                 if transport_icon(ui, accent, "previous", false).on_hover_text("Previous").clicked() { self.previous(ctx); }
@@ -251,31 +332,32 @@ impl eframe::App for Pulse {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().slider_width = 82.0;
                     if ui.add(egui::Slider::new(&mut self.settings.volume, 0.0..=1.0).show_value(false)).on_hover_text("Volume").changed() { self.audio.volume(self.settings.volume); self.dirty = true; }
-                    ui.label(RichText::new(format!("{}%", (self.settings.volume*100.0).round() as i32)).small().color(MUTED));
+                    ui.label(RichText::new(format!("{}%", (self.settings.volume*100.0).round() as i32)).small().color(muted));
                 });
             });
-            if !self.status.is_empty() { ui.label(RichText::new(self.status.as_str()).small().color(MUTED)); }
+            if !self.status.is_empty() { ui.label(RichText::new(self.status.as_str()).small().color(muted)); }
         });
-        egui::SidePanel::left("sidebar").frame(egui::Frame::new().fill(CONTAINER).inner_margin(12)).exact_width(190.0).resizable(false).show(ctx, |ui| {
+        egui::SidePanel::left("sidebar").frame(egui::Frame::new().fill(container).inner_margin(12)).exact_width(190.0).resizable(false).show(ctx, |ui| {
             ui.add_space(6.0); ui.label(RichText::new("Pulse").size(26.0)); ui.add_space(6.0);
-            ui.label(RichText::new("Library").small().color(MUTED));
+            if ui.button("Mini-player").clicked() { self.set_mini(ctx, true); }
+            ui.label(RichText::new("Library").small().color(muted));
             for (page, label) in [(Page::Songs,"All songs"), (Page::Artists,"Artists"), (Page::Albums,"Albums"), (Page::Favourites,"Favourites"), (Page::Playlists,"Playlists"), (Page::Queue,"Queue"), (Page::Settings,"Settings")] {
-                if ui.add_sized([ui.available_width(), 30.0], egui::Button::new(RichText::new(label).color(if self.page == page { accent.color() } else { MUTED })).fill(if self.page == page { accent.selected() } else { Color32::TRANSPARENT }).frame(true)).clicked() { self.page = page; self.playlist = None; self.playlist_name.clear(); self.group = None; self.search.clear(); }
+                if ui.add_sized([ui.available_width(), 30.0], egui::Button::new(RichText::new(label).color(if self.page == page { accent.color() } else { muted })).fill(if self.page == page { accent.selected() } else { Color32::TRANSPARENT }).frame(true)).clicked() { self.page = page; self.playlist = None; self.playlist_name.clear(); self.group = None; self.search.clear(); }
             }
             ui.add_space(4.0); ui.separator();
             if ui.add(egui::Button::new(RichText::new("+ Add folder").color(accent.on_primary())).fill(accent.color())).clicked() { if let Some(path) = rfd::FileDialog::new().pick_folder() { self.enqueue(vec![path]); } }
-            if ui.add(egui::Button::new(RichText::new("+ Add files").color(accent.color())).fill(HIGH)).clicked() { if let Some(paths) = rfd::FileDialog::new().add_filter("Music", &["mp3","flac","wav","ogg","m4a","aac","mp4","aiff","aif"]).pick_files() { self.enqueue(paths); } }
+            if ui.add(egui::Button::new(RichText::new("+ Add files").color(accent.color())).fill(high)).clicked() { if let Some(paths) = rfd::FileDialog::new().add_filter("Music", &["mp3","flac","wav","ogg","m4a","aac","mp4","aiff","aif"]).pick_files() { self.enqueue(paths); } }
 
-            ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| { ui.label(RichText::new(env!("CARGO_PKG_VERSION")).small().color(MUTED));
+            ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| { ui.label(RichText::new(env!("CARGO_PKG_VERSION")).small().color(muted));
                 ui.add_enabled_ui(self.scan.is_none(), |ui| { ui.menu_button("Library actions", |ui| { if ui.button("Clear library (keep files)").clicked() { self.clear(); ui.close_menu(); } }); });
             });
         });
-        egui::SidePanel::right("now_playing").frame(egui::Frame::new().fill(CONTAINER).inner_margin(12)).exact_width(230.0).resizable(false).show(ctx, |ui| {
+        egui::SidePanel::right("now_playing").frame(egui::Frame::new().fill(container).inner_margin(12)).exact_width(230.0).resizable(false).show(ctx, |ui| {
             ui.add_space(12.0); ui.label(RichText::new("Now playing").size(18.0)); ui.add_space(12.0);
             if let Some(cover) = &self.cover { let size = cover.size_vec2(); let factor = (198.0 / size.x).min(198.0 / size.y); ui.add(egui::Image::new((cover.id(), size)).fit_to_exact_size(size*factor)); }
-            else { let (rect, _) = ui.allocate_exact_size(Vec2::splat(198.0), egui::Sense::hover()); ui.painter().rect_filled(rect, 16.0, HIGH); ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "♪", egui::FontId::proportional(54.0), MUTED); }
-            if let Some(track) = self.current.and_then(|i| self.settings.tracks.get(i)) { ui.add_space(12.0); ui.label(RichText::new(track.title.as_str()).size(22.0)); ui.label(RichText::new(track.artist.as_str()).color(MUTED)); ui.label(&track.album); ui.separator(); ui.label(RichText::new(track.path.extension().unwrap_or_default().to_string_lossy().to_uppercase()).color(accent.color())); }
-            else { ui.heading("Nothing playing"); ui.label(RichText::new("Choose a song to begin.").color(MUTED)); }
+            else { let (rect, _) = ui.allocate_exact_size(Vec2::splat(198.0), egui::Sense::hover()); ui.painter().rect_filled(rect, 16.0, high); ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "♪", egui::FontId::proportional(54.0), muted); }
+            if let Some(track) = self.current.and_then(|i| self.settings.tracks.get(i)) { ui.add_space(12.0); ui.label(RichText::new(track.title.as_str()).size(22.0)); ui.label(RichText::new(track.artist.as_str()).color(muted)); ui.label(&track.album); ui.separator(); ui.label(RichText::new(track.path.extension().unwrap_or_default().to_string_lossy().to_uppercase()).color(accent.color())); }
+            else { ui.heading("Nothing playing"); ui.label(RichText::new("Choose a song to begin.").color(muted)); }
             if let Some(path) = self.current.and_then(|i| self.settings.tracks.get(i)).map(|t| t.path.clone()) {
                 if ui.button(if self.settings.favourites.contains(&path) { "♥ Favourited" } else { "♡ Favourite" }).clicked() { self.favourite(path); }
             }
@@ -287,13 +369,22 @@ impl eframe::App for Pulse {
                     ui.heading(RichText::new("Settings").size(32.0));
                     ui.add_space(12.0);
                     ui.heading("Appearance");
+                    let old_theme = self.settings.theme;
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.settings.theme, Theme::Dark, "Dark");
+                        ui.selectable_value(&mut self.settings.theme, Theme::Light, "Light");
+                        ui.selectable_value(&mut self.settings.theme, Theme::System, "System");
+                    });
+                    if old_theme != self.settings.theme { self.dirty = true; ctx.request_repaint(); }
+                    if ui.checkbox(&mut self.settings.restore_playback, "Restore last track, position and queue").changed() { self.dirty = true; }
+                    if ui.checkbox(&mut self.settings.mini_on_top, "Keep mini-player above other windows").changed() { self.dirty = true; }
                     ui.label("Material 3 accent colour");
                     if ui.checkbox(&mut self.settings.dynamic_accent, "Use album artwork colours").changed() { self.dirty = true; ctx.request_repaint(); }
                     ui.horizontal_wrapped(|ui| {
                         for choice in Accent::ALL {
                             let label = if self.settings.accent == choice { format!("✓ {}", choice.label()) } else { choice.label().to_owned() };
                             if ui.add(egui::Button::new(RichText::new(label).color(choice.on_primary())).fill(choice.color())).clicked() {
-                                self.settings.accent = choice; self.settings.dynamic_accent = false; Self::apply_style(ctx, choice); self.dirty = true; ctx.request_repaint();
+                                self.settings.accent = choice; self.settings.dynamic_accent = false; Self::apply_style(ctx, choice, light); self.dirty = true; ctx.request_repaint();
                             }
                         }
                     });
@@ -310,7 +401,7 @@ impl eframe::App for Pulse {
                     ui.label("Sorting also controls sequential playback. Track numbers come from audio tags; unnumbered tracks appear last.");
                     if ui.button("Reset appearance and sorting").clicked() {
                         self.settings.accent = Accent::default(); self.settings.dynamic_accent = false; self.settings.sort = Sort::default(); self.settings.descending = false;
-                        Self::apply_style(ctx, self.settings.accent); self.dirty = true; ctx.request_repaint();
+                        Self::apply_style(ctx, self.settings.accent, light); self.dirty = true; ctx.request_repaint();
                     }
                 });
                 return;
@@ -353,7 +444,7 @@ impl eframe::App for Pulse {
             }
             let title = self.group.clone().unwrap_or_else(|| match self.page { Page::Songs => "All songs", Page::Artists => "Artists", Page::Albums => "Albums", Page::Settings => "Settings", Page::Favourites => "Favourites", Page::Playlists => "Playlist", Page::Queue => "Queue" }.into());
             ui.heading(RichText::new(title).size(32.0));
-            ui.label(RichText::new(format!("{} tracks in your library", self.settings.tracks.len())).color(MUTED));
+            ui.label(RichText::new(format!("{} tracks in your library", self.settings.tracks.len())).color(muted));
             ui.add_space(8.0);
             ui.add_sized([ui.available_width(), 42.0], egui::TextEdit::singleline(&mut self.search).hint_text("Search songs, artists or albums...").desired_width(f32::INFINITY));
             ui.add_space(8.0);
@@ -372,8 +463,8 @@ impl eframe::App for Pulse {
                             std::thread::spawn(move || { let image = library::cover(&path).map(|im| image::imageops::thumbnail(&im,128,128)); let _ = tx.send((path,image)); ctx.request_repaint(); });
                         }
                         let (rect,response) = ui.allocate_exact_size(Vec2::splat(128.0),egui::Sense::click());
-                        ui.painter().rect_filled(rect,12.0,HIGH);
-                        if let Some(Some(tex)) = self.album_covers.get(&path) { ui.painter().image(tex.id(),rect,egui::Rect::from_min_max(egui::pos2(0.0,0.0),egui::pos2(1.0,1.0)),Color32::WHITE); } else { ui.painter().text(rect.center(),egui::Align2::CENTER_CENTER,"♪",egui::FontId::proportional(32.0),MUTED); }
+                        ui.painter().rect_filled(rect,12.0,high);
+                        if let Some(Some(tex)) = self.album_covers.get(&path) { ui.painter().image(tex.id(),rect,egui::Rect::from_min_max(egui::pos2(0.0,0.0),egui::pos2(1.0,1.0)),Color32::WHITE); } else { ui.painter().text(rect.center(),egui::Align2::CENTER_CENTER,"♪",egui::FontId::proportional(32.0),muted); }
                         if response.clicked() || ui.add(egui::Label::new(&name).truncate().sense(egui::Sense::click())).clicked() { self.group = Some(name.clone()); self.search.clear(); }
                     }); }); }
                 }); });
@@ -400,21 +491,21 @@ impl eframe::App for Pulse {
                     let cell = egui::Rect::from_min_size(egui::pos2(x+5.0, rect.top()), Vec2::new((cols[j]-10.0).max(1.0), rect.height()));
                     let painter = ui.painter().with_clip_rect(cell.intersect(ui.clip_rect()));
                     let font = egui::FontId::proportional(if header { 12.0 } else { 13.0 });
-                    painter.text(cell.left_center(), egui::Align2::LEFT_CENTER, value, font, if header || j == 4 { MUTED } else { color });
+                    painter.text(cell.left_center(), egui::Align2::LEFT_CENTER, value, font, if header || j == 4 { muted } else { color });
                     x += cols[j];
                 }
             };
             let (header, _) = ui.allocate_exact_size(Vec2::new(width, 28.0), egui::Sense::hover());
-            draw_columns(ui, header, ["#", "Title", "Artist", "Album", "Time"], MUTED, true);
+            draw_columns(ui, header, ["#", "Title", "Artist", "Album", "Time"], muted, true);
             ui.separator();
             egui::ScrollArea::vertical().auto_shrink([false,false]).show_rows(ui, 42.0, indices.len(), |ui, rows| {
                 for row in rows {
                     let i = indices[row]; let t = &self.settings.tracks[i];
                     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 42.0), egui::Sense::click());
-                    if self.selected == Some(i) || response.hovered() { ui.painter().rect_filled(rect, 12.0, if self.selected == Some(i) { accent.selected() } else { HIGH }); }
+                    if self.selected == Some(i) || response.hovered() { ui.painter().rect_filled(rect, 12.0, if self.selected == Some(i) { accent.selected() } else { high }); }
                     let number = if self.current == Some(i) { if self.audio.playing() { "II".to_owned() } else { ">".to_owned() } } else { t.number.map(|n| n.to_string()).unwrap_or_else(|| "—".into()) };
                     let duration = stamp(t.seconds);
-                    let color = if self.current == Some(i) { accent.color() } else { ui.visuals().text_color() };
+                    let color = if self.current == Some(i) || self.selected == Some(i) { if self.selected == Some(i) || !light { accent.color() } else { accent.on_primary() } } else { ui.visuals().text_color() };
                     draw_columns(ui, rect, [&number, &t.title, &t.artist, &t.album, &duration], color, false);
                     if response.clicked() { self.selected = Some(i); if response.interact_pointer_pos().map_or(false, |p| p.x < rect.left()+30.0) { play = Some(i); } }
                     if response.double_clicked() { play = Some(i); }
@@ -453,7 +544,7 @@ fn transport_icon(ui: &mut egui::Ui, accent: Accent, kind: &str, active: bool) -
     let p = ui.painter(); let c = r.center();
     if main { p.circle_filled(c, 23.0, if response.hovered() { accent.color().gamma_multiply(0.9) } else { accent.color() }); }
     else if active || response.hovered() { p.rect_filled(r, 16.0, if active { accent.selected() } else { CONTAINER }); }
-    let color = if main { accent.on_primary() } else if active { accent.color() } else { MUTED };
+    let color = if main { accent.on_primary() } else if active { accent.color() } else { ui.visuals().widgets.inactive.fg_stroke.color };
     let pt = |x: f32, y: f32| c + Vec2::new(x,y);
     let line = |a: (f32,f32), b: (f32,f32)| { p.line_segment([pt(a.0,a.1),pt(b.0,b.1)], egui::Stroke::new(1.8,color)); };
     let triangle = |dir: f32, offset: f32| { p.add(egui::Shape::convex_polygon(vec![pt(offset-5.0*dir,-7.0),pt(offset-5.0*dir,7.0),pt(offset+6.0*dir,0.0)],color,egui::Stroke::NONE)); };
