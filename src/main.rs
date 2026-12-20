@@ -6,7 +6,7 @@ use audio::Audio;
 use library::Track;
 use eframe::egui::{self, Color32, RichText, Vec2, TextureHandle};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, path::PathBuf, sync::mpsc::{self, Receiver, TryRecvError}, time::Duration};
+use std::{collections::{HashSet, HashMap, VecDeque}, path::PathBuf, sync::mpsc::{self, Receiver, TryRecvError}, time::Duration};
 
 const MUTED: Color32 = Color32::from_rgb(202, 196, 208);
 const SURFACE: Color32 = Color32::from_rgb(20, 18, 24);
@@ -14,11 +14,11 @@ const CONTAINER: Color32 = Color32::from_rgb(33, 31, 38);
 const HIGH: Color32 = Color32::from_rgb(43, 41, 48);
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Default)]
-enum Accent { #[default] Lavender, Blue, Teal, Green, Rose, Amber, Red, Slate, Monochrome }
+enum Accent { Custom([u8; 3]), #[default] Lavender, Blue, Teal, Green, Rose, Amber, Red, Slate, Monochrome }
 impl Accent {
     const ALL: [Self; 9] = [Self::Lavender, Self::Blue, Self::Teal, Self::Green, Self::Rose, Self::Amber, Self::Red, Self::Slate, Self::Monochrome];
-    fn label(self) -> &'static str { match self { Self::Lavender => "Lavender", Self::Blue => "Blue", Self::Teal => "Teal", Self::Green => "Green", Self::Rose => "Rose", Self::Amber => "Amber", Self::Red => "Red", Self::Slate => "Slate", Self::Monochrome => "Monochrome" } }
-    fn color(self) -> Color32 { let (r,g,b) = match self { Self::Lavender => (208,188,255), Self::Blue => (168,199,250), Self::Teal => (128,213,200), Self::Green => (181,217,156), Self::Rose => (255,177,200), Self::Amber => (244,192,120), Self::Red => (255,180,171), Self::Slate => (188,199,220), Self::Monochrome => (212,212,212) }; Color32::from_rgb(r,g,b) }
+    fn label(self) -> &'static str { match self { Self::Custom(_) => "Artwork", Self::Lavender => "Lavender", Self::Blue => "Blue", Self::Teal => "Teal", Self::Green => "Green", Self::Rose => "Rose", Self::Amber => "Amber", Self::Red => "Red", Self::Slate => "Slate", Self::Monochrome => "Monochrome" } }
+    fn color(self) -> Color32 { let (r,g,b) = match self { Self::Custom([r,g,b]) => (r,g,b), Self::Lavender => (208,188,255), Self::Blue => (168,199,250), Self::Teal => (128,213,200), Self::Green => (181,217,156), Self::Rose => (255,177,200), Self::Amber => (244,192,120), Self::Red => (255,180,171), Self::Slate => (188,199,220), Self::Monochrome => (212,212,212) }; Color32::from_rgb(r,g,b) }
     fn selected(self) -> Color32 { let c = self.color(); Color32::from_rgb(c.r()/4+22,c.g()/4+22,c.b()/4+22) }
     fn on_primary(self) -> Color32 { let c = self.color(); Color32::from_rgb(c.r()/6,c.g()/6,c.b()/6) }
 }
@@ -32,14 +32,17 @@ impl Sort {
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Default)]
 enum Repeat { #[default] Off, All, One }
 #[derive(Serialize, Deserialize)]
+struct Playlist { name: String, tracks: Vec<PathBuf> }
+#[derive(Serialize, Deserialize)]
 #[serde(default)]
-struct Settings { tracks: Vec<Track>, volume: f32, shuffle: bool, repeat: Repeat, accent: Accent, sort: Sort, descending: bool }
-impl Default for Settings { fn default() -> Self { Self { tracks: Vec::new(), volume: 0.65, shuffle: false, repeat: Repeat::Off, accent: Accent::default(), sort: Sort::default(), descending: false } } }
+struct Settings { playlists: Vec<Playlist>, favourites: HashSet<PathBuf>, dynamic_accent: bool, tracks: Vec<Track>, volume: f32, shuffle: bool, repeat: Repeat, accent: Accent, sort: Sort, descending: bool }
+impl Default for Settings { fn default() -> Self { Self { playlists: Vec::new(), favourites: HashSet::new(), dynamic_accent: false, tracks: Vec::new(), volume: 0.65, shuffle: false, repeat: Repeat::Off, accent: Accent::default(), sort: Sort::default(), descending: false } } }
 fn config_path() -> PathBuf { dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("Pulse").join("library.json") }
 fn stamp(seconds: f32) -> String { let s = seconds.max(0.0) as u64; if s >= 3600 { format!("{}:{:02}:{:02}", s/3600, s/60%60, s%60) } else { format!("{}:{:02}", s/60, s%60) } }
 #[derive(PartialEq, Clone)]
-enum Page { Songs, Artists, Albums, Settings }
+enum Page { Songs, Artists, Albums, Settings, Favourites, Playlists, Queue }
 struct Pulse {
+    queue: VecDeque<PathBuf>, playlist: Option<usize>, playlist_name: String, artwork_accent: Option<Accent>, album_covers: HashMap<PathBuf, Option<TextureHandle>>, cover_jobs: HashSet<PathBuf>, cover_tx: mpsc::Sender<(PathBuf, Option<image::RgbaImage>)>, cover_rx: Receiver<(PathBuf, Option<image::RgbaImage>)>,
     settings: Settings, audio: Audio, current: Option<usize>, selected: Option<usize>,
     cover: Option<TextureHandle>, search: String, page: Page, group: Option<String>,
     metadata: Option<Receiver<Vec<(usize, PathBuf, Option<u32>)>>>, scan: Option<Receiver<Vec<Track>>>, pending: Vec<PathBuf>, known: HashSet<PathBuf>,
@@ -51,7 +54,8 @@ impl Pulse {
         Self::apply_style(&cc.egui_ctx, settings.accent);
         settings.volume = settings.volume.clamp(0.0, 1.0);
         let known = settings.tracks.iter().map(|t| t.path.clone()).collect();
-        let mut app = Self { settings, audio: Audio::new(), current: None, selected: None, cover: None, search: String::new(), page: Page::Songs, group: None, metadata: None, scan: None, pending: Vec::new(), known, status: String::new(), history: Vec::new(), seek_preview: None, dirty: false };
+        let (cover_tx, cover_rx) = mpsc::channel();
+        let mut app = Self { queue: VecDeque::new(), playlist: None, playlist_name: String::new(), artwork_accent: None, album_covers: HashMap::new(), cover_jobs: HashSet::new(), cover_tx, cover_rx, settings, audio: Audio::new(), current: None, selected: None, cover: None, search: String::new(), page: Page::Songs, group: None, metadata: None, scan: None, pending: Vec::new(), known, status: String::new(), history: Vec::new(), seek_preview: None, dirty: false };
         let missing: Vec<_> = app.settings.tracks.iter().enumerate().filter(|(_, t)| !t.number_checked).map(|(i,t)| (i,t.path.clone())).collect();
         if !missing.is_empty() {
             let (tx, rx) = mpsc::channel();
@@ -129,7 +133,9 @@ impl Pulse {
             Ok(()) => {
                 if remember { if let Some(old) = self.current { if old != index { self.history.push(old); } } }
                 self.current = Some(index); self.selected = Some(index); self.seek_preview = None;
-                self.cover = library::cover(&track.path).map(|img| {
+                let artwork = library::cover(&track.path);
+                self.artwork_accent = artwork.as_ref().and_then(artwork_color);
+                self.cover = artwork.map(|img| {
                     let color = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
                     ctx.load_texture("album-cover", color, egui::TextureOptions::LINEAR)
                 });
@@ -137,6 +143,19 @@ impl Pulse {
             }
             Err(e) => self.status = format!("Cannot play {}: {e}", track.title),
         }
+    }
+    fn effective_accent(&self) -> Accent { if self.settings.dynamic_accent { self.artwork_accent.unwrap_or(self.settings.accent) } else { self.settings.accent } }
+    fn favourite(&mut self, path: PathBuf) { if !self.settings.favourites.remove(&path) { self.settings.favourites.insert(path); } self.dirty = true; }
+    fn remove_track(&mut self, index: usize) {
+        let path = self.settings.tracks[index].path.clone();
+        self.settings.tracks.remove(index); self.known.remove(&path);
+        self.settings.favourites.remove(&path); self.queue.retain(|p| p != &path);
+        for list in &mut self.settings.playlists { list.tracks.retain(|p| p != &path); }
+        let adjust = |i: usize| if i == index { None } else { Some(if i > index { i-1 } else { i }) };
+        if self.current == Some(index) { self.audio.stop(); self.cover = None; self.artwork_accent = None; }
+        self.current = self.current.and_then(adjust); self.selected = self.selected.and_then(adjust);
+        self.history = self.history.iter().copied().filter_map(adjust).collect();
+        self.dirty = true;
     }
     fn ordered_indices(&self) -> Vec<usize> {
         let mut indices: Vec<usize> = (0..self.settings.tracks.len()).collect();
@@ -159,6 +178,13 @@ impl Pulse {
     }
     fn next(&mut self, ctx: &egui::Context, automatic: bool) {
         let n = self.settings.tracks.len(); if n == 0 { return; }
+        if !(automatic && self.settings.repeat == Repeat::One && self.current.is_some()) {
+            while let Some(path) = self.queue.pop_front() {
+                if let Some(i) = self.settings.tracks.iter().position(|t| t.path == path) {
+                    if automatic { self.audio.stop(); } self.play(i, ctx, true); return;
+                }
+            }
+        }
         let order = self.ordered_indices();
         let next = match self.current {
             None => order.first().copied(),
@@ -174,11 +200,16 @@ impl Pulse {
         if let Some(i) = self.history.pop().or_else(|| self.current.and_then(|i| { let order = self.ordered_indices(); let pos = order.iter().position(|&j| j == i)?; order.get(pos.saturating_sub(1)).copied() })) { self.play(i, ctx, false); }
     }
     fn toggle(&mut self, ctx: &egui::Context) { if self.audio.playing() || self.audio.loaded() && !self.audio.ended() { self.audio.toggle(); } else if let Some(i) = self.current.or(self.selected) { self.play(i, ctx, false); } else { self.next(ctx, false); } }
-    fn clear(&mut self) { self.metadata = None; self.audio.stop(); self.current = None; self.selected = None; self.cover = None; self.history.clear(); self.settings.tracks.clear(); self.known.clear(); self.dirty = true; self.save(); self.status = "Library cleared. Your files have not been deleted.".into(); }
+    fn clear(&mut self) { self.metadata = None; self.audio.stop(); self.current = None; self.selected = None; self.cover = None; self.history.clear(); self.settings.tracks.clear(); self.settings.favourites.clear(); for p in &mut self.settings.playlists { p.tracks.clear(); } self.queue.clear(); self.artwork_accent = None; self.album_covers.clear(); self.known.clear(); self.dirty = true; self.save(); self.status = "Library cleared. Your files have not been deleted.".into(); }
 }
 impl eframe::App for Pulse {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let accent = self.settings.accent;
+        while let Ok((path, image)) = self.cover_rx.try_recv() {
+            self.cover_jobs.remove(&path);
+            let texture = image.map(|img| ctx.load_texture("album-grid", egui::ColorImage::from_rgba_unmultiplied([img.width() as usize,img.height() as usize], img.as_raw()), egui::TextureOptions::LINEAR));
+            self.album_covers.insert(path, texture);
+        }
+        let accent = self.effective_accent(); Self::apply_style(ctx, accent);
         self.poll_scan();
         if let Some(rx) = &self.metadata {
             match rx.try_recv() {
@@ -226,12 +257,12 @@ impl eframe::App for Pulse {
             if !self.status.is_empty() { ui.label(RichText::new(self.status.as_str()).small().color(MUTED)); }
         });
         egui::SidePanel::left("sidebar").frame(egui::Frame::new().fill(CONTAINER).inner_margin(12)).exact_width(190.0).resizable(false).show(ctx, |ui| {
-            ui.add_space(14.0); ui.label(RichText::new("Pulse").size(26.0)); ui.add_space(24.0);
+            ui.add_space(6.0); ui.label(RichText::new("Pulse").size(26.0)); ui.add_space(6.0);
             ui.label(RichText::new("Library").small().color(MUTED));
-            for (page, label) in [(Page::Songs,"All songs"), (Page::Artists,"Artists"), (Page::Albums,"Albums"), (Page::Settings,"Settings")] {
-                if ui.add_sized([ui.available_width(), 44.0], egui::Button::new(RichText::new(label).color(if self.page == page { accent.color() } else { MUTED })).fill(if self.page == page { accent.selected() } else { Color32::TRANSPARENT }).frame(true)).clicked() { self.page = page; self.group = None; self.search.clear(); }
+            for (page, label) in [(Page::Songs,"All songs"), (Page::Artists,"Artists"), (Page::Albums,"Albums"), (Page::Favourites,"Favourites"), (Page::Playlists,"Playlists"), (Page::Queue,"Queue"), (Page::Settings,"Settings")] {
+                if ui.add_sized([ui.available_width(), 30.0], egui::Button::new(RichText::new(label).color(if self.page == page { accent.color() } else { MUTED })).fill(if self.page == page { accent.selected() } else { Color32::TRANSPARENT }).frame(true)).clicked() { self.page = page; self.playlist = None; self.playlist_name.clear(); self.group = None; self.search.clear(); }
             }
-            ui.add_space(16.0); ui.separator();
+            ui.add_space(4.0); ui.separator();
             if ui.add(egui::Button::new(RichText::new("+ Add folder").color(accent.on_primary())).fill(accent.color())).clicked() { if let Some(path) = rfd::FileDialog::new().pick_folder() { self.enqueue(vec![path]); } }
             if ui.add(egui::Button::new(RichText::new("+ Add files").color(accent.color())).fill(HIGH)).clicked() { if let Some(paths) = rfd::FileDialog::new().add_filter("Music", &["mp3","flac","wav","ogg","m4a","aac","mp4","aiff","aif"]).pick_files() { self.enqueue(paths); } }
 
@@ -245,6 +276,9 @@ impl eframe::App for Pulse {
             else { let (rect, _) = ui.allocate_exact_size(Vec2::splat(198.0), egui::Sense::hover()); ui.painter().rect_filled(rect, 16.0, HIGH); ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "♪", egui::FontId::proportional(54.0), MUTED); }
             if let Some(track) = self.current.and_then(|i| self.settings.tracks.get(i)) { ui.add_space(12.0); ui.label(RichText::new(track.title.as_str()).size(22.0)); ui.label(RichText::new(track.artist.as_str()).color(MUTED)); ui.label(&track.album); ui.separator(); ui.label(RichText::new(track.path.extension().unwrap_or_default().to_string_lossy().to_uppercase()).color(accent.color())); }
             else { ui.heading("Nothing playing"); ui.label(RichText::new("Choose a song to begin.").color(MUTED)); }
+            if let Some(path) = self.current.and_then(|i| self.settings.tracks.get(i)).map(|t| t.path.clone()) {
+                if ui.button(if self.settings.favourites.contains(&path) { "♥ Favourited" } else { "♡ Favourite" }).clicked() { self.favourite(path); }
+            }
         });
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.add_space(10.0);
@@ -254,11 +288,12 @@ impl eframe::App for Pulse {
                     ui.add_space(12.0);
                     ui.heading("Appearance");
                     ui.label("Material 3 accent colour");
+                    if ui.checkbox(&mut self.settings.dynamic_accent, "Use album artwork colours").changed() { self.dirty = true; ctx.request_repaint(); }
                     ui.horizontal_wrapped(|ui| {
                         for choice in Accent::ALL {
                             let label = if self.settings.accent == choice { format!("✓ {}", choice.label()) } else { choice.label().to_owned() };
                             if ui.add(egui::Button::new(RichText::new(label).color(choice.on_primary())).fill(choice.color())).clicked() {
-                                self.settings.accent = choice; Self::apply_style(ctx, choice); self.dirty = true; ctx.request_repaint();
+                                self.settings.accent = choice; self.settings.dynamic_accent = false; Self::apply_style(ctx, choice); self.dirty = true; ctx.request_repaint();
                             }
                         }
                     });
@@ -274,13 +309,49 @@ impl eframe::App for Pulse {
                     if old != (self.settings.sort, self.settings.descending) { self.dirty = true; }
                     ui.label("Sorting also controls sequential playback. Track numbers come from audio tags; unnumbered tracks appear last.");
                     if ui.button("Reset appearance and sorting").clicked() {
-                        self.settings.accent = Accent::default(); self.settings.sort = Sort::default(); self.settings.descending = false;
+                        self.settings.accent = Accent::default(); self.settings.dynamic_accent = false; self.settings.sort = Sort::default(); self.settings.descending = false;
                         Self::apply_style(ctx, self.settings.accent); self.dirty = true; ctx.request_repaint();
                     }
                 });
                 return;
             }
-            let title = self.group.clone().unwrap_or_else(|| match self.page { Page::Songs => "All songs", Page::Artists => "Artists", Page::Albums => "Albums", Page::Settings => "Settings" }.into());
+            if self.page == Page::Queue {
+                ui.heading("Playback queue");
+                if ui.button("Clear queue").clicked() { self.queue.clear(); }
+                let mut action = None;
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for (i,path) in self.queue.iter().enumerate() {
+                        ui.push_id(i, |ui| { ui.horizontal(|ui| {
+                            if ui.add_enabled(i>0, egui::Button::new("↑")).clicked() { action = Some((i,0)); }
+                            if ui.add_enabled(i+1<self.queue.len(), egui::Button::new("↓")).clicked() { action = Some((i,1)); }
+                            if ui.button("Remove").clicked() { action = Some((i,2)); }
+                            if let Some(t) = self.settings.tracks.iter().find(|t| &t.path == path) { ui.label(&t.title); }
+                        }); });
+                    }
+                });
+                if let Some((i,op)) = action { match op { 0 => self.queue.swap(i,i-1), 1 => self.queue.swap(i,i+1), _ => { self.queue.remove(i); } } }
+                if self.queue.is_empty() { ui.label("Queue is empty. Right-click a song to add it."); }
+                return;
+            }
+            if self.page == Page::Playlists {
+                ui.horizontal(|ui| {
+                    ui.text_edit_singleline(&mut self.playlist_name);
+                    let name = self.playlist_name.trim().to_owned();
+                    if let Some(i) = self.playlist {
+                        if ui.button("Rename").clicked() && !name.is_empty() { self.settings.playlists[i].name = name.clone(); self.dirty = true; }
+                        if ui.button("Delete playlist").clicked() { self.settings.playlists.remove(i); self.playlist = None; self.playlist_name.clear(); self.dirty = true; }
+                        if ui.button("Back").clicked() { self.playlist = None; self.playlist_name.clear(); }
+                    } else if ui.button("Create playlist").clicked() && !name.is_empty() {
+                        self.settings.playlists.push(Playlist { name, tracks: Vec::new() }); self.playlist_name.clear(); self.dirty = true;
+                    }
+                });
+                if self.playlist.is_none() {
+                    egui::ScrollArea::vertical().show(ui, |ui| { for (i,p) in self.settings.playlists.iter().enumerate() { if ui.button(format!("{} · {} tracks",p.name,p.tracks.len())).clicked() { self.playlist = Some(i); self.playlist_name = p.name.clone(); } } });
+                    return;
+                }
+                if ui.button("Queue playlist").clicked() { self.queue.extend(self.settings.playlists[self.playlist.unwrap()].tracks.iter().cloned()); }
+            }
+            let title = self.group.clone().unwrap_or_else(|| match self.page { Page::Songs => "All songs", Page::Artists => "Artists", Page::Albums => "Albums", Page::Settings => "Settings", Page::Favourites => "Favourites", Page::Playlists => "Playlist", Page::Queue => "Queue" }.into());
             ui.heading(RichText::new(title).size(32.0));
             ui.label(RichText::new(format!("{} tracks in your library", self.settings.tracks.len())).color(MUTED));
             ui.add_space(8.0);
@@ -290,7 +361,25 @@ impl eframe::App for Pulse {
             ui.separator();
             if self.settings.tracks.is_empty() { ui.add_space(40.0); ui.vertical_centered(|ui| { ui.heading("No music in your library"); ui.label("Import a music folder or drop some audio files."); }); return; }
             let q = self.search.to_lowercase();
-            if self.page != Page::Songs && self.group.is_none() {
+            if self.page == Page::Albums && self.group.is_none() {
+                let mut albums = std::collections::BTreeMap::new();
+                for t in &self.settings.tracks { if format!("{} {}",t.album,t.artist).to_lowercase().contains(&q) { albums.entry(t.album.clone()).or_insert(t.path.clone()); } }
+                egui::ScrollArea::vertical().show(ui, |ui| { ui.horizontal_wrapped(|ui| {
+                    for (name,path) in albums { ui.push_id(&name, |ui| { ui.vertical(|ui| {
+                        ui.set_width(132.0);
+                        if !self.album_covers.contains_key(&path) && self.cover_jobs.len() < 4 && self.cover_jobs.insert(path.clone()) {
+                            let tx = self.cover_tx.clone(); let path = path.clone(); let ctx = ctx.clone();
+                            std::thread::spawn(move || { let image = library::cover(&path).map(|im| image::imageops::thumbnail(&im,128,128)); let _ = tx.send((path,image)); ctx.request_repaint(); });
+                        }
+                        let (rect,response) = ui.allocate_exact_size(Vec2::splat(128.0),egui::Sense::click());
+                        ui.painter().rect_filled(rect,12.0,HIGH);
+                        if let Some(Some(tex)) = self.album_covers.get(&path) { ui.painter().image(tex.id(),rect,egui::Rect::from_min_max(egui::pos2(0.0,0.0),egui::pos2(1.0,1.0)),Color32::WHITE); } else { ui.painter().text(rect.center(),egui::Align2::CENTER_CENTER,"♪",egui::FontId::proportional(32.0),MUTED); }
+                        if response.clicked() || ui.add(egui::Label::new(&name).truncate().sense(egui::Sense::click())).clicked() { self.group = Some(name.clone()); self.search.clear(); }
+                    }); }); }
+                }); });
+                return;
+            }
+            if self.page == Page::Artists && self.group.is_none() {
                 let mut groups = std::collections::BTreeMap::<String, usize>::new();
                 for t in &self.settings.tracks { let name = if self.page == Page::Artists { &t.artist } else { &t.album }; if name.to_lowercase().contains(&q) { *groups.entry(name.clone()).or_default() += 1; } }
                 egui::ScrollArea::vertical().show(ui, |ui| { for (name, count) in groups { if ui.button(format!("{name}  ·  {count} tracks")).clicked() { self.group = Some(name); self.search.clear(); } } });
@@ -299,9 +388,10 @@ impl eframe::App for Pulse {
             let indices: Vec<_> = self.ordered_indices().into_iter().filter(|&i| {
                 let t = &self.settings.tracks[i];
                 let matches_group = self.group.as_ref().map_or(true, |g| if self.page == Page::Artists { &t.artist == g } else { &t.album == g });
-                matches_group && (q.is_empty() || [&t.title, &t.artist, &t.album].iter().any(|s| s.to_lowercase().contains(&q)))
+                let included = match self.page { Page::Favourites => self.settings.favourites.contains(&t.path), Page::Playlists => self.playlist.is_some_and(|i| self.settings.playlists[i].tracks.contains(&t.path)), _ => true };
+                included && matches_group && (q.is_empty() || [&t.title, &t.artist, &t.album].iter().any(|s| s.to_lowercase().contains(&q)))
             }).collect();
-            let mut play = None;
+            let mut play = None; let mut remove = None;
             let width = ui.available_width().max(180.0);
             let cols = [30.0, (width-96.0)*0.44, (width-96.0)*0.28, (width-96.0)*0.28, 48.0];
             let draw_columns = |ui: &mut egui::Ui, rect: egui::Rect, values: [&str; 5], color: Color32, header: bool| {
@@ -328,14 +418,34 @@ impl eframe::App for Pulse {
                     draw_columns(ui, rect, [&number, &t.title, &t.artist, &t.album, &duration], color, false);
                     if response.clicked() { self.selected = Some(i); if response.interact_pointer_pos().map_or(false, |p| p.x < rect.left()+30.0) { play = Some(i); } }
                     if response.double_clicked() { play = Some(i); }
+                    let path = t.path.clone();
+                    response.context_menu(|ui| {
+                        if ui.button("Play now").clicked() { play = Some(i); ui.close_menu(); }
+                        if ui.button("Play next").clicked() { self.queue.push_front(path.clone()); ui.close_menu(); }
+                        if ui.button("Add to queue").clicked() { self.queue.push_back(path.clone()); ui.close_menu(); }
+                        if ui.button(if self.settings.favourites.contains(&path) { "Remove favourite" } else { "Add favourite" }).clicked() { self.favourite(path.clone()); ui.close_menu(); }
+                        ui.menu_button("Add to playlist", |ui| { for p in &mut self.settings.playlists { if ui.button(&p.name).clicked() { if !p.tracks.contains(&path) { p.tracks.push(path.clone()); self.dirty = true; } ui.close_menu(); } } });
+                        if let Some(j) = self.playlist { if ui.button("Remove from playlist").clicked() { self.settings.playlists[j].tracks.retain(|p| p != &path); self.dirty = true; ui.close_menu(); } }
+                        if ui.button("Open file location").clicked() { if let Some(parent) = path.parent() { let command = if cfg!(windows) { "explorer" } else if cfg!(target_os="macos") { "open" } else { "xdg-open" }; if let Err(e) = std::process::Command::new(command).arg(parent).spawn() { self.status = e.to_string(); } } ui.close_menu(); }
+                        if ui.button("Remove from library (keep file)").clicked() { remove = Some(i); ui.close_menu(); }
+                    });
                 }
             });
-            if let Some(i) = play { if self.current == Some(i) && self.audio.playing() { self.audio.toggle(); } else { self.play(i, ctx, true); } }
+            if let Some(i) = remove { self.remove_track(i); } else if let Some(i) = play { if self.current == Some(i) && self.audio.playing() { self.audio.toggle(); } else { self.play(i, ctx, true); } }
         });
         if self.dirty && self.scan.is_none() && !ctx.input(|i| i.pointer.any_down()) { self.save(); }
         if self.metadata.is_some() || self.scan.is_some() || self.audio.loaded() { ctx.request_repaint_after(Duration::from_millis(150)); }
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) { self.save(); }
+}
+fn artwork_color(img: &image::RgbaImage) -> Option<Accent> {
+    let mut bins = [(0u64,0u64,0u64,0u64); 64];
+    for p in img.pixels().step_by(8) { let [r,g,b,a] = p.0; if a < 128 { continue; } let hi = r.max(g).max(b); let lo = r.min(g).min(b); if hi-lo < 30 || hi < 45 { continue; }
+        let bin = &mut bins[(r as usize/64)*16+(g as usize/64)*4+b as usize/64]; bin.0+=1; bin.1+=r as u64; bin.2+=g as u64; bin.3+=b as u64;
+    }
+    let &(n,r,g,b) = bins.iter().max_by_key(|v| v.0)?; if n==0 { return None; }
+    let lift = |v:u64| (v/n*55/100+110) as u8;
+    Some(Accent::Custom([lift(r),lift(g),lift(b)]))
 }
 fn transport_icon(ui: &mut egui::Ui, accent: Accent, kind: &str, active: bool) -> egui::Response {
     let main = kind == "play" || kind == "pause";
