@@ -10,13 +10,18 @@ pub struct Track {
     pub artist: String,
     pub album: String,
     pub seconds: f32,
+    #[serde(default)]
+    pub number: Option<u32>,
+    #[serde(default)]
+    pub number_checked: bool,
 }
 impl Track {
     pub fn read(path: PathBuf) -> Self {
-        let mut track = Self { title: path.file_stem().unwrap_or_default().to_string_lossy().into_owned(), path, artist: "Unknown artist".into(), album: "Unknown album".into(), seconds: 0.0 };
+        let mut track = Self { title: path.file_stem().unwrap_or_default().to_string_lossy().into_owned(), path, artist: "Unknown artist".into(), album: "Unknown album".into(), seconds: 0.0, number: None, number_checked: true };
         if let Ok(file) = lofty::read_from_path(&track.path) {
             track.seconds = file.properties().duration().as_secs_f32();
             if let Some(tag) = file.primary_tag().or_else(|| file.first_tag()) {
+                track.number = tag.track();
                 if let Some(s) = tag.title() { track.title = s.into_owned(); }
                 if let Some(s) = tag.artist() { track.artist = s.into_owned(); }
                 if let Some(s) = tag.album() { track.album = s.into_owned(); }
