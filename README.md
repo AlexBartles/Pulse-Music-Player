@@ -36,6 +36,3 @@ On Debian/Ubuntu install `build-essential pkg-config libasound2-dev libgl1-mesa-
 ## Known limits / next steps
 
 No playlists, media keys, output-device switching, gapless playback, tag editing, streaming, installer, or tested performance measurements yet. File dialogs and loading artwork may briefly block the UI. Large libraries may benefit from indexing rather than sorting on repaint. A track with an unsupported codec is reported in the status line. No music or external services are included.
-
-## Interface update
-Flat charcoal theme, column-based library, and custom vector playback controls. Existing library settings are retained.
