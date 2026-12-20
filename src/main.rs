@@ -8,8 +8,15 @@ use eframe::egui::{self, Color32, RichText, Vec2, TextureHandle};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, path::PathBuf, sync::mpsc::{self, Receiver, TryRecvError}, time::Duration};
 
-const ACCENT: Color32 = Color32::from_rgb(155, 190, 255);
-const MUTED: Color32 = Color32::from_rgb(155, 155, 160);
+const ACCENT: Color32 = Color32::from_rgb(208, 188, 255);
+const MUTED: Color32 = Color32::from_rgb(202, 196, 208);
+
+const SURFACE: Color32 = Color32::from_rgb(20, 18, 24);
+const CONTAINER: Color32 = Color32::from_rgb(33, 31, 38);
+const HIGH: Color32 = Color32::from_rgb(43, 41, 48);
+const SELECTED: Color32 = Color32::from_rgb(74, 68, 88);
+const ON_SELECTED: Color32 = Color32::from_rgb(232, 222, 248);
+const ON_PRIMARY: Color32 = Color32::from_rgb(56, 30, 114);
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Default)]
 enum Repeat { #[default] Off, All, One }
@@ -31,21 +38,25 @@ impl Pulse {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let mut style = (*cc.egui_ctx.style()).clone();
         style.visuals = egui::Visuals::dark();
-        style.visuals.panel_fill = Color32::from_gray(24);
-        style.visuals.window_fill = Color32::from_gray(30);
-        style.visuals.extreme_bg_color = Color32::from_gray(18);
-        style.visuals.faint_bg_color = Color32::from_gray(29);
-        style.visuals.widgets.inactive.bg_fill = Color32::from_gray(34);
-        style.visuals.widgets.hovered.bg_fill = Color32::from_gray(48);
-        style.visuals.widgets.active.bg_fill = Color32::from_gray(58);
-        style.visuals.selection.bg_fill = Color32::from_gray(48);
-        style.visuals.selection.stroke.color = ACCENT;
+        style.visuals.panel_fill = SURFACE;
+        style.visuals.window_fill = CONTAINER;
+        style.visuals.extreme_bg_color = HIGH;
+        style.visuals.faint_bg_color = CONTAINER;
+        style.visuals.widgets.inactive.bg_fill = HIGH;
+        style.visuals.widgets.hovered.bg_fill = SELECTED;
+        style.visuals.widgets.active.bg_fill = SELECTED;
+        style.visuals.selection.bg_fill = SELECTED;
+        style.visuals.selection.stroke.color = ON_SELECTED;
+        style.visuals.override_text_color = Some(Color32::from_rgb(230, 225, 229));
+        style.visuals.widgets.active.fg_stroke.color = ACCENT;
+        style.visuals.widgets.hovered.fg_stroke.color = ON_SELECTED;
+        style.visuals.widgets.inactive.fg_stroke.color = MUTED;
         for w in [&mut style.visuals.widgets.noninteractive, &mut style.visuals.widgets.inactive, &mut style.visuals.widgets.hovered, &mut style.visuals.widgets.active, &mut style.visuals.widgets.open] {
-            w.corner_radius = egui::CornerRadius::same(3);
+            w.corner_radius = egui::CornerRadius::same(16);
             w.bg_stroke = egui::Stroke::NONE;
         }
-        style.spacing.item_spacing = Vec2::new(8.0, 6.0);
-        style.spacing.button_padding = Vec2::new(10.0, 6.0);
+        style.spacing.item_spacing = Vec2::new(8.0, 8.0);
+        style.spacing.button_padding = Vec2::new(16.0, 8.0);
         cc.egui_ctx.set_style(style);
         let mut settings: Settings = std::fs::read(config_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         settings.volume = settings.volume.clamp(0.0, 1.0);
@@ -133,7 +144,7 @@ impl eframe::App for Pulse {
         let dropped = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect::<Vec<_>>());
         if !dropped.is_empty() { self.enqueue(dropped); }
         if !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Space)) { self.toggle(ctx); }
-        egui::TopBottomPanel::bottom("transport").exact_height(92.0).show(ctx, |ui| {
+        egui::TopBottomPanel::bottom("transport").frame(egui::Frame::new().fill(HIGH).inner_margin(12)).exact_height(112.0).show(ctx, |ui| {
             ui.add_space(5.0);
             let total = self.audio.duration;
             ui.horizontal(|ui| {
@@ -147,7 +158,7 @@ impl eframe::App for Pulse {
             });
             ui.horizontal(|ui| {
                 let width = ui.available_width();
-                ui.allocate_ui_with_layout(Vec2::new((width-360.0).max(120.0)/2.0, 42.0), egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                ui.allocate_ui_with_layout(Vec2::new((width-400.0).max(120.0)/2.0, 42.0), egui::Layout::top_down(egui::Align::LEFT), |ui| {
                     if let Some(t) = self.current.and_then(|i| self.settings.tracks.get(i)) {
                         ui.add(egui::Label::new(RichText::new(&t.title).strong()).truncate());
                         ui.add(egui::Label::new(RichText::new(&t.artist).small().color(MUTED)).truncate());
@@ -167,33 +178,35 @@ impl eframe::App for Pulse {
             });
             if !self.status.is_empty() { ui.label(RichText::new(self.status.as_str()).small().color(MUTED)); }
         });
-        egui::SidePanel::left("sidebar").exact_width(174.0).resizable(false).show(ctx, |ui| {
-            ui.add_space(14.0); ui.label(RichText::new("Pulse").size(23.0).strong()); ui.add_space(24.0);
+        egui::SidePanel::left("sidebar").frame(egui::Frame::new().fill(CONTAINER).inner_margin(12)).exact_width(190.0).resizable(false).show(ctx, |ui| {
+            ui.add_space(14.0); ui.label(RichText::new("Pulse").size(26.0)); ui.add_space(24.0);
             ui.label(RichText::new("Library").small().color(MUTED));
             for (page, label) in [(Page::Songs,"All songs"), (Page::Artists,"Artists"), (Page::Albums,"Albums")] {
-                if ui.add_sized([ui.available_width(), 32.0], egui::Button::new(label).selected(self.page == page).frame(self.page == page)).clicked() { self.page = page; self.group = None; self.search.clear(); }
+                if ui.add_sized([ui.available_width(), 44.0], egui::Button::new(RichText::new(label).color(if self.page == page { ON_SELECTED } else { MUTED })).fill(if self.page == page { SELECTED } else { Color32::TRANSPARENT }).frame(true)).clicked() { self.page = page; self.group = None; self.search.clear(); }
             }
             ui.add_space(16.0); ui.separator();
-            if ui.add(egui::Button::new("+ Add folder").frame(false)).clicked() { if let Some(path) = rfd::FileDialog::new().pick_folder() { self.enqueue(vec![path]); } }
-            if ui.add(egui::Button::new("+ Add files").frame(false)).clicked() { if let Some(paths) = rfd::FileDialog::new().add_filter("Music", &["mp3","flac","wav","ogg","m4a","aac","mp4","aiff","aif"]).pick_files() { self.enqueue(paths); } }
+            if ui.add(egui::Button::new(RichText::new("+ Add folder").color(ON_PRIMARY)).fill(ACCENT)).clicked() { if let Some(path) = rfd::FileDialog::new().pick_folder() { self.enqueue(vec![path]); } }
+            if ui.add(egui::Button::new(RichText::new("+ Add files").color(ACCENT)).fill(HIGH)).clicked() { if let Some(paths) = rfd::FileDialog::new().add_filter("Music", &["mp3","flac","wav","ogg","m4a","aac","mp4","aiff","aif"]).pick_files() { self.enqueue(paths); } }
 
-            ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| { ui.label(RichText::new("v0.1.1").small().color(MUTED));
+            ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| { ui.label(RichText::new("v0.2.0").small().color(MUTED));
                 ui.add_enabled_ui(self.scan.is_none(), |ui| { ui.menu_button("Library settings", |ui| { if ui.button("Clear library (keep files)").clicked() { self.clear(); ui.close_menu(); } }); });
             });
         });
-        egui::SidePanel::right("now_playing").exact_width(218.0).resizable(false).show(ctx, |ui| {
-            ui.add_space(12.0); ui.label(RichText::new("Now playing").size(15.0).strong()); ui.add_space(12.0);
+        egui::SidePanel::right("now_playing").frame(egui::Frame::new().fill(CONTAINER).inner_margin(12)).exact_width(230.0).resizable(false).show(ctx, |ui| {
+            ui.add_space(12.0); ui.label(RichText::new("Now playing").size(18.0)); ui.add_space(12.0);
             if let Some(cover) = &self.cover { let size = cover.size_vec2(); let factor = (198.0 / size.x).min(198.0 / size.y); ui.add(egui::Image::new((cover.id(), size)).fit_to_exact_size(size*factor)); }
-            else { let (rect, _) = ui.allocate_exact_size(Vec2::splat(198.0), egui::Sense::hover()); ui.painter().rect_filled(rect, 2.0, Color32::from_gray(36)); ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "♪", egui::FontId::proportional(54.0), MUTED); }
-            if let Some(track) = self.current.and_then(|i| self.settings.tracks.get(i)) { ui.add_space(12.0); ui.label(RichText::new(track.title.as_str()).size(18.0).strong()); ui.label(RichText::new(track.artist.as_str()).color(MUTED)); ui.label(&track.album); ui.separator(); ui.label(RichText::new(track.path.extension().unwrap_or_default().to_string_lossy().to_uppercase()).color(ACCENT)); }
+            else { let (rect, _) = ui.allocate_exact_size(Vec2::splat(198.0), egui::Sense::hover()); ui.painter().rect_filled(rect, 16.0, HIGH); ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "♪", egui::FontId::proportional(54.0), MUTED); }
+            if let Some(track) = self.current.and_then(|i| self.settings.tracks.get(i)) { ui.add_space(12.0); ui.label(RichText::new(track.title.as_str()).size(22.0)); ui.label(RichText::new(track.artist.as_str()).color(MUTED)); ui.label(&track.album); ui.separator(); ui.label(RichText::new(track.path.extension().unwrap_or_default().to_string_lossy().to_uppercase()).color(ACCENT)); }
             else { ui.heading("Nothing playing"); ui.label(RichText::new("Choose a song to begin.").color(MUTED)); }
         });
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.add_space(10.0);
             let title = self.group.clone().unwrap_or_else(|| match self.page { Page::Songs => "All songs", Page::Artists => "Artists", Page::Albums => "Albums" }.into());
-            ui.heading(RichText::new(title).size(25.0));
+            ui.heading(RichText::new(title).size(32.0));
             ui.label(RichText::new(format!("{} tracks in your library", self.settings.tracks.len())).color(MUTED));
-            ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search songs, artists or albums...").desired_width(f32::INFINITY));
+            ui.add_space(8.0);
+            ui.add_sized([ui.available_width(), 42.0], egui::TextEdit::singleline(&mut self.search).hint_text("Search songs, artists or albums...").desired_width(f32::INFINITY));
+            ui.add_space(8.0);
             if self.group.is_some() && ui.button("< Back").clicked() { self.group = None; self.search.clear(); }
             ui.separator();
             if self.settings.tracks.is_empty() { ui.add_space(40.0); ui.vertical_centered(|ui| { ui.heading("No music in your library"); ui.label("Import a music folder or drop some audio files."); }); return; }
@@ -225,11 +238,11 @@ impl eframe::App for Pulse {
             let (header, _) = ui.allocate_exact_size(Vec2::new(width, 28.0), egui::Sense::hover());
             draw_columns(ui, header, ["#", "Title", "Artist", "Album", "Time"], MUTED, true);
             ui.separator();
-            egui::ScrollArea::vertical().auto_shrink([false,false]).show_rows(ui, 34.0, indices.len(), |ui, rows| {
+            egui::ScrollArea::vertical().auto_shrink([false,false]).show_rows(ui, 42.0, indices.len(), |ui, rows| {
                 for row in rows {
                     let i = indices[row]; let t = &self.settings.tracks[i];
-                    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 34.0), egui::Sense::click());
-                    if self.selected == Some(i) || response.hovered() { ui.painter().rect_filled(rect, 2.0, Color32::from_gray(if self.selected == Some(i) { 48 } else { 34 })); }
+                    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 42.0), egui::Sense::click());
+                    if self.selected == Some(i) || response.hovered() { ui.painter().rect_filled(rect, 12.0, if self.selected == Some(i) { SELECTED } else { HIGH }); }
                     let number = if self.current == Some(i) { if self.audio.playing() { "II".to_owned() } else { ">".to_owned() } } else { (row+1).to_string() };
                     let duration = stamp(t.seconds);
                     let color = if self.current == Some(i) { ACCENT } else { ui.visuals().text_color() };
@@ -247,11 +260,11 @@ impl eframe::App for Pulse {
 }
 fn transport_icon(ui: &mut egui::Ui, kind: &str, active: bool) -> egui::Response {
     let main = kind == "play" || kind == "pause";
-    let (r, response) = ui.allocate_exact_size(Vec2::splat(if main { 38.0 } else { 32.0 }), egui::Sense::click());
+    let (r, response) = ui.allocate_exact_size(Vec2::splat(if main { 48.0 } else { 36.0 }), egui::Sense::click());
     let p = ui.painter(); let c = r.center();
-    if main { p.circle_filled(c, 18.0, if response.hovered() { Color32::WHITE } else { Color32::from_gray(220) }); }
-    else if response.hovered() { p.rect_filled(r, 3.0, Color32::from_gray(45)); }
-    let color = if main { Color32::from_gray(20) } else if active { ACCENT } else { MUTED };
+    if main { p.circle_filled(c, 23.0, if response.hovered() { ON_SELECTED } else { ACCENT }); }
+    else if active || response.hovered() { p.rect_filled(r, 16.0, if active { SELECTED } else { CONTAINER }); }
+    let color = if main { ON_PRIMARY } else if active { ACCENT } else { MUTED };
     let pt = |x: f32, y: f32| c + Vec2::new(x,y);
     let line = |a: (f32,f32), b: (f32,f32)| { p.line_segment([pt(a.0,a.1),pt(b.0,b.1)], egui::Stroke::new(1.8,color)); };
     let triangle = |dir: f32, offset: f32| { p.add(egui::Shape::convex_polygon(vec![pt(offset-5.0*dir,-7.0),pt(offset-5.0*dir,7.0),pt(offset+6.0*dir,0.0)],color,egui::Stroke::NONE)); };
