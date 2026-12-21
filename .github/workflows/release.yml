@@ -36,11 +36,23 @@ jobs:
     steps:
       - name: Verify build
         run: |
-          gh run view "$RUN_ID" --json conclusion,workflowName,headSha > build.json
+          gh api "repos/$GH_REPO/actions/runs/$RUN_ID" > build.json
 
-          jq -e '.conclusion == "success" and .workflowName == "Build Pulse"' build.json
+          echo "Build information:"
+          jq '{name, path, status, conclusion, event, head_branch, head_sha}' build.json
 
-          echo "BUILD_SHA=$(jq -r '.headSha' build.json)" >> "$GITHUB_ENV"
+          if ! jq -e '.conclusion == "success"' build.json; then
+            echo "::error::The selected build has not completed successfully."
+            exit 1
+          fi
+
+          if ! jq -e '.path | startswith(".github/workflows/build.yml")' build.json; then
+            echo "::error::The selected run is not from build.yml."
+            exit 1
+          fi
+
+          echo "BUILD_SHA=$(jq -r '.head_sha' build.json)" >> "$GITHUB_ENV"
+
 
       - name: Download Windows executable
         uses: actions/download-artifact@v4
