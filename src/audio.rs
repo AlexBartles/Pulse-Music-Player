@@ -2,12 +2,13 @@ use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink, Source};
 use std::{fs::File, path::Path, time::Duration};
 
 pub struct Audio {
+    pub equalizer: crate::equalizer::Control,
     sink: Option<Sink>,
     stream: Option<OutputStream>,
     pub duration: f32,
 }
 impl Audio {
-    pub fn new() -> Self { Self { sink: None, stream: None, duration: 0.0 } }
+    pub fn new() -> Self { Self { equalizer: crate::equalizer::Control::default(), sink: None, stream: None, duration: 0.0 } }
     pub fn load(&mut self, path: &Path, volume: f32, fallback_duration: f32) -> Result<(), String> {
         let file = File::open(path).map_err(|e| e.to_string())?;
         let decoder = Decoder::try_from(file).map_err(|e| e.to_string())?;
@@ -16,7 +17,7 @@ impl Audio {
         self.sink.take();
         let sink = Sink::connect_new(self.stream.as_ref().unwrap().mixer());
         sink.set_volume(volume);
-        sink.append(decoder);
+        sink.append(crate::equalizer::Equalized::new(decoder, self.equalizer.clone()));
         self.sink = Some(sink);
         self.duration = duration;
         Ok(())

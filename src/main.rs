@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod audio;
+mod equalizer;
 mod library;
 mod desktop;
 mod updates;
@@ -48,8 +49,8 @@ struct Listening { plays: u64, seconds: f64, last_played: u64 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
-struct Settings { listening: HashMap<PathBuf, Listening>, auto_check_updates: bool, media_controls: bool, close_to_tray: bool, minimise_to_tray: bool, auto_resume: bool, theme: Theme, restore_playback: bool, last_track: Option<PathBuf>, last_position: f32, saved_queue: VecDeque<PathBuf>, mini_on_top: bool, playlists: Vec<Playlist>, favourites: HashSet<PathBuf>, dynamic_accent: bool, tracks: Vec<Track>, volume: f32, shuffle: bool, repeat: Repeat, accent: Accent, sort: Sort, descending: bool }
-impl Default for Settings { fn default() -> Self { Self { listening: HashMap::new(), auto_check_updates: true, media_controls: true, close_to_tray: false, minimise_to_tray: false, auto_resume: false, theme: Theme::Dark, restore_playback: true, last_track: None, last_position: 0.0, saved_queue: VecDeque::new(), mini_on_top: false, playlists: Vec::new(), favourites: HashSet::new(), dynamic_accent: false, tracks: Vec::new(), volume: 0.65, shuffle: false, repeat: Repeat::Off, accent: Accent::default(), sort: Sort::default(), descending: false } } }
+struct Settings { equalizer: equalizer::Config, listening: HashMap<PathBuf, Listening>, auto_check_updates: bool, media_controls: bool, close_to_tray: bool, minimise_to_tray: bool, auto_resume: bool, theme: Theme, restore_playback: bool, last_track: Option<PathBuf>, last_position: f32, saved_queue: VecDeque<PathBuf>, mini_on_top: bool, playlists: Vec<Playlist>, favourites: HashSet<PathBuf>, dynamic_accent: bool, tracks: Vec<Track>, volume: f32, shuffle: bool, repeat: Repeat, accent: Accent, sort: Sort, descending: bool }
+impl Default for Settings { fn default() -> Self { Self { equalizer: equalizer::Config::default(), listening: HashMap::new(), auto_check_updates: true, media_controls: true, close_to_tray: false, minimise_to_tray: false, auto_resume: false, theme: Theme::Dark, restore_playback: true, last_track: None, last_position: 0.0, saved_queue: VecDeque::new(), mini_on_top: false, playlists: Vec::new(), favourites: HashSet::new(), dynamic_accent: false, tracks: Vec::new(), volume: 0.65, shuffle: false, repeat: Repeat::Off, accent: Accent::default(), sort: Sort::default(), descending: false } } }
 fn config_path() -> PathBuf { dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("Pulse").join("library.json") }
 fn stamp(seconds: f32) -> String { let s = seconds.max(0.0) as u64; if s >= 3600 { format!("{}:{:02}:{:02}", s/3600, s/60%60, s%60) } else { format!("{}:{:02}", s/60, s%60) } }
 #[derive(PartialEq, Clone)]
@@ -66,9 +67,11 @@ impl Pulse {
         let mut settings: Settings = std::fs::read(config_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         Self::apply_style(&cc.egui_ctx, settings.accent, settings.theme.light(&cc.egui_ctx));
         settings.volume = settings.volume.clamp(0.0, 1.0);
+        settings.equalizer.sanitize();
         let known = settings.tracks.iter().map(|t| t.path.clone()).collect();
         let (cover_tx, cover_rx) = mpsc::channel();
         let mut app = Self { listen_tick: Instant::now(), session_seconds: 0.0, session_counted: false, stats_pending: false, reset_stats: false, updates: updates::State::default(), desktop: None, hidden: false, quitting: false, mini: false, normal_size: Vec2::new(1280.0,820.0), last_checkpoint: Instant::now(), queue: VecDeque::new(), playlist: None, playlist_name: String::new(), artwork_accent: None, album_covers: HashMap::new(), cover_jobs: HashSet::new(), cover_tx, cover_rx, settings, audio: Audio::new(), current: None, selected: None, cover: None, search: String::new(), page: Page::Songs, group: None, metadata: None, scan: None, pending: Vec::new(), known, status: String::new(), history: Vec::new(), seek_preview: None, dirty: false };
+        app.audio.equalizer.set(app.settings.equalizer);
         let missing: Vec<_> = app.settings.tracks.iter().enumerate().filter(|(_, t)| !t.number_checked).map(|(i,t)| (i,t.path.clone())).collect();
         if !missing.is_empty() {
             let (tx, rx) = mpsc::channel();
@@ -436,6 +439,24 @@ impl eframe::App for Pulse {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.heading(RichText::new("Settings").size(32.0));
                     ui.add_space(12.0);
+                    ui.heading("Audio equaliser");
+                    let old_eq = self.settings.equalizer;
+                    ui.checkbox(&mut self.settings.equalizer.enabled, "Enable equaliser");
+                    let preset = equalizer::PRESETS.iter().find(|(_, bands)| *bands == self.settings.equalizer.bands).map(|(name, _)| *name).unwrap_or("Custom");
+                    egui::ComboBox::from_id_salt("eq-preset").selected_text(preset).show_ui(ui, |ui| {
+                        for (name, bands) in equalizer::PRESETS {
+                            if ui.selectable_label(preset == name, name).clicked() { self.settings.equalizer.bands = bands; }
+                        }
+                    });
+                    ui.add_enabled_ui(self.settings.equalizer.enabled, |ui| {
+                        for (i, label) in equalizer::LABELS.iter().enumerate() {
+                            ui.add(egui::Slider::new(&mut self.settings.equalizer.bands[i], -12.0..=12.0).step_by(0.5).suffix(" dB").text(*label));
+                        }
+                    });
+                    if ui.button("Reset to flat").clicked() { self.settings.equalizer.bands = [0.0; 10]; }
+                    ui.label("Automatic headroom reduces volume when boosting frequencies.");
+                    if old_eq != self.settings.equalizer { self.audio.equalizer.set(self.settings.equalizer); self.dirty = true; }
+                    ui.separator();
                     ui.heading("Updates");
                     if ui.checkbox(&mut self.settings.auto_check_updates, "Check for updates on startup").changed() { self.dirty = true; }
                     self.updates.ui(ui);
