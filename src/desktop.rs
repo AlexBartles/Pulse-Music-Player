@@ -16,6 +16,23 @@ pub enum MediaCommand { Toggle, Play, Pause, Next, Previous, Stop, Seek(f32) }
 #[derive(Clone, Copy)]
 pub enum Command { Media(MediaCommand), Toggle, Play, Pause, Next, Previous, Stop, Seek(f32), Show, Quit }
 
+#[cfg(windows)]
+fn restore_window(window: usize) {
+    use std::ffi::c_void;
+    #[link(name = "user32")]
+    extern "system" {
+        fn IsIconic(hwnd: *mut c_void) -> i32;
+        fn ShowWindow(hwnd: *mut c_void, command: i32) -> i32;
+        fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+    }
+    let hwnd = window as *mut c_void;
+    unsafe {
+        // SW_RESTORE for minimised windows; SW_SHOW preserves maximised windows.
+        ShowWindow(hwnd, if IsIconic(hwnd) != 0 { 9 } else { 5 });
+        SetForegroundWindow(hwnd);
+    }
+}
+
 pub fn icon_rgba() -> Vec<u8> {
     let mut pixels = Vec::with_capacity(64 * 64 * 4);
     let line = [(9.,33.),(20.,33.),(27.,16.),(36.,48.),(43.,30.),(55.,30.)];
@@ -71,7 +88,19 @@ impl Desktop {
             let icon = tray_icon::Icon::from_rgba(icon_rgba(),64,64).map_err(|e| e.to_string())?;
             let tray = TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip("Pulse Music").with_icon(icon).build().map_err(|e| e.to_string())?;
             let repaint = ctx.clone();
-            MenuEvent::set_event_handler(Some(move |event: MenuEvent| { if let Some((_,cmd)) = actions.iter().find(|(id,_)| id == &event.id) { let _ = tx.send(*cmd); repaint.request_repaint(); } }));
+            // A hidden native window may not receive a redraw until it is shown.
+            #[cfg(windows)]
+            let window = hwnd.map(|h| h as usize);
+            MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+                if let Some((_,cmd)) = actions.iter().find(|(id,_)| id == &event.id) {
+                    let _ = tx.send(*cmd);
+                    #[cfg(windows)]
+                    if matches!(cmd, Command::Show | Command::Quit) {
+                        if let Some(window) = window { restore_window(window); }
+                    }
+                    repaint.request_repaint();
+                }
+            }));
             Ok(tray)
         })();
         let (tray,tray_error) = match tray_result { Ok(t) => (Some(t),None), Err(e) => (None,Some(e)) };
