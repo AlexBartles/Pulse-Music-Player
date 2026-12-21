@@ -26,6 +26,10 @@ permissions:
 jobs:
   release:
     runs-on: ubuntu-22.04
+    
+    permissions:
+      contents: write
+      actions: read
 
     env:
       GH_TOKEN: ${{ github.token }}
@@ -104,11 +108,17 @@ jobs:
 
       - name: Verify release tag
         run: |
-          if gh api "repos/$GH_REPO/commits/$TAG" --jq '.sha' > tag-sha.txt 2>/dev/null; then
-            if [ "$(cat tag-sha.txt)" != "$BUILD_SHA" ]; then
-              echo "::error::Existing tag points to a different commit."
-              exit 1
-            fi
+          if ! TAG_SHA=$(gh api "repos/$GH_REPO/commits/$TAG" --jq '.sha'); then
+            echo "::error::Tag $TAG does not exist or cannot be accessed."
+            exit 1
+          fi
+
+          echo "Tag commit:   $TAG_SHA"
+          echo "Build commit: $BUILD_SHA"
+
+          if [ "$TAG_SHA" != "$BUILD_SHA" ]; then
+            echo "::error::Tag points to a different commit than the build."
+            exit 1
           fi
 
       - name: Publish GitHub release
@@ -128,7 +138,7 @@ jobs:
             gh release create "$TAG" \
               dist/pulse-player.exe \
               dist/pulse-player \
-              --target "$BUILD_SHA" \
+              --verify-tag \
               --title "Pulse $TAG" \
               --generate-notes \
               "${FLAGS[@]}"
