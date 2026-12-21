@@ -107,6 +107,8 @@ jobs:
           file dist/pulse-player.exe dist/pulse-player
 
       - name: Create or verify release tag
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
         run: |
           if TAG_SHA=$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq '.object.sha' 2>/dev/null); then
             TAG_SHA=$(gh api "repos/$GH_REPO/commits/$TAG" --jq '.sha')
