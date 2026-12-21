@@ -3364,9 +3364,15 @@ mod tests {
 
     #[test]
     fn uri_decoding() {
+        #[cfg(not(windows))]
         assert_eq!(
             uri_to_path("file:///home/user/My%20Music/01%20Song.flac"),
             Some(PathBuf::from("/home/user/My Music/01 Song.flac"))
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            uri_to_path("file:///C:/Users/user/My%20Music/01%20Song.flac"),
+            Some(PathBuf::from(r"C:\Users\user\My Music\01 Song.flac"))
         );
         assert_eq!(uri_to_path("https://example.com/song.mp3"), None);
     }
