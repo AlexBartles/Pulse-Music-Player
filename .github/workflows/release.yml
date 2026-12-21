@@ -1,0 +1,99 @@
+
+name: Publish Pulse Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release version (e.g. v0.4.4)'
+        required: true
+        type: string
+      run_id:
+        description: 'Successful Build Pulse workflow run ID'
+        required: true
+        type: string
+      prerelease:
+        description: 'Mark as a pre-release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  release:
+    runs-on: ubuntu-22.04
+
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ inputs.tag }}
+      RUN_ID: ${{ inputs.run_id }}
+      PRERELEASE: ${{ inputs.prerelease }}
+
+    steps:
+      - name: Verify build
+        run: |
+          gh run view "$RUN_ID" --json conclusion,workflowName,headSha > build.json
+
+          jq -e '.conclusion == "success" and .workflowName == "Build Pulse"' build.json
+
+          echo "BUILD_SHA=$(jq -r '.headSha' build.json)" >> "$GITHUB_ENV"
+
+      - name: Download Windows executable
+        uses: actions/download-artifact@v4
+        with:
+          name: Pulse-Windows-x64
+          path: dist
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Download Linux executable
+        uses: actions/download-artifact@v4
+        with:
+          name: Pulse-Linux-x64
+          path: dist
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Verify executables
+        run: |
+          test -s dist/pulse-player.exe
+          test -s dist/pulse-player
+          chmod +x dist/pulse-player
+          ls -lh dist/
+          file dist/pulse-player.exe dist/pulse-player
+
+      - name: Verify release tag
+        run: |
+          if gh api "repos/$GH_REPO/commits/$TAG" --jq '.sha' > tag-sha.txt 2>/dev/null; then
+            if [ "$(cat tag-sha.txt)" != "$BUILD_SHA" ]; then
+              echo "Error: Existing tag points to a different commit."
+              exit 1
+            fi
+          fi
+
+      - name: Publish GitHub release
+        run: |
+          FLAGS=()
+
+          if [ "$PRERELEASE" = "true" ]; then
+            FLAGS+=(--prerelease)
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              dist/pulse-player.exe \
+              dist/pulse-player \
+              --clobber
+          else
+            gh release create "$TAG" \
+              dist/pulse-player.exe \
+              dist/pulse-player \
+              --target "$BUILD_SHA" \
+              --title "Pulse $TAG" \
+              --generate-notes \
+              "${FLAGS[@]}"
+          fi
