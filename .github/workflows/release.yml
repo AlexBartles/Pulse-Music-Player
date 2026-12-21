@@ -9,8 +9,9 @@ on:
         required: true
         type: string
       run_id:
-        description: 'Successful Build Pulse workflow run ID'
-        required: true
+        description: 'Build run ID (leave blank for latest successful build)'
+        required: false
+        default: ''
         type: string
       prerelease:
         description: 'Mark as a pre-release'
@@ -34,32 +35,55 @@ jobs:
       PRERELEASE: ${{ inputs.prerelease }}
 
     steps:
-      - name: Verify build
+      - name: Find successful build
+        id: build
         run: |
-          gh api "repos/$GH_REPO/actions/runs/$RUN_ID" > build.json
+          if [ -z "$RUN_ID" ]; then
+            RUN_ID=$(gh run list \
+              --workflow build.yml \
+              --branch main \
+              --event push \
+              --status success \
+              --limit 1 \
+              --json databaseId \
+              --jq '.[0].databaseId // empty')
+          fi
 
-          echo "Build information:"
-          jq '{name, path, status, conclusion, event, head_branch, head_sha}' build.json
-
-          if ! jq -e '.conclusion == "success"' build.json; then
-            echo "::error::The selected build has not completed successfully."
+          if [ -z "$RUN_ID" ]; then
+            echo "::error::No successful Build Pulse run found."
             exit 1
           fi
 
-          if ! jq -e '.path | startswith(".github/workflows/build.yml")' build.json; then
-            echo "::error::The selected run is not from build.yml."
+          echo "Selected build run: $RUN_ID"
+
+          gh api "repos/$GH_REPO/actions/runs/$RUN_ID" > build.json
+
+          jq '{name, path, status, conclusion, event, head_branch, head_sha}' build.json
+
+          if ! jq -e '.path == ".github/workflows/build.yml"' build.json; then
+            echo "::error::Selected run is not Build Pulse."
+            exit 1
+          fi
+
+          if ! jq -e '.conclusion == "success"' build.json; then
+            echo "::error::Selected build was not successful."
+            exit 1
+          fi
+
+          if ! jq -e '.event == "push" or .event == "workflow_dispatch"' build.json; then
+            echo "::error::Select a push or manually triggered build, not a pull request."
             exit 1
           fi
 
           echo "BUILD_SHA=$(jq -r '.head_sha' build.json)" >> "$GITHUB_ENV"
-
+          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
 
       - name: Download Windows executable
         uses: actions/download-artifact@v4
         with:
           name: Pulse-Windows-x64
           path: dist
-          run-id: ${{ inputs.run_id }}
+          run-id: ${{ steps.build.outputs.run_id }}
           github-token: ${{ github.token }}
 
       - name: Download Linux executable
@@ -67,7 +91,7 @@ jobs:
         with:
           name: Pulse-Linux-x64
           path: dist
-          run-id: ${{ inputs.run_id }}
+          run-id: ${{ steps.build.outputs.run_id }}
           github-token: ${{ github.token }}
 
       - name: Verify executables
@@ -82,7 +106,7 @@ jobs:
         run: |
           if gh api "repos/$GH_REPO/commits/$TAG" --jq '.sha' > tag-sha.txt 2>/dev/null; then
             if [ "$(cat tag-sha.txt)" != "$BUILD_SHA" ]; then
-              echo "Error: Existing tag points to a different commit."
+              echo "::error::Existing tag points to a different commit."
               exit 1
             fi
           fi
