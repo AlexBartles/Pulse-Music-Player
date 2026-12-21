@@ -2,19 +2,76 @@
 
 A local-file desktop music player written in Rust. Native egui/OpenGL interface. The source has not been compiled.
 
-## Windows quick start
+## Windows quick start (x86_64)
 
-1. Install Rust using https://rustup.rs/ (stable MSVC toolchain).
-2. If prompted, install Microsoft Visual Studio Build Tools with the **Desktop development with C++** workload and Windows SDK: https://visualstudio.microsoft.com/visual-cpp-build-tools/.
-3. Open a new PowerShell window in this directory.
-4. Run `cargo run` (or double-click `run.bat`). The initial build needs internet access to download dependencies.
-5. For a release build, run `cargo build --release` (or `build.bat`). The executable is `target\release\pulse-player.exe`.
+### Prebuilt executable
 
-Use current stable Rust (`rustup update stable`). This project uses pinned versions of eframe, rodio and lofty but does not include a generated Cargo.lock yet; Cargo will generate one on the first build. Keep it for reproducibility.
+Download `pulse-player.exe` from the [latest release](https://github.com/AlexBartles/Pulse-Music-Player/releases/latest), then double-click it or open PowerShell in the download directory:
 
-## Linux (experimental)
+```powershell
+.\pulse-player.exe
+```
 
-On Debian/Ubuntu install `build-essential pkg-config libasound2-dev libgl1-mesa-dev libxkbcommon-dev libwayland-dev libx11-dev libxi-dev libxcursor-dev libxrandr-dev libdbus-1-dev` and ensure an XDG desktop portal is available for file dialogs. Then install Rust and run `cargo run`. macOS: install Xcode Command Line Tools and Rust, then `cargo run`. Neither platform has been tested.
+No Rust installation is required to run the prebuilt executable.
+
+### Build from source
+
+Install stable Rust from https://rustup.rs/ using the MSVC toolchain. Install [Microsoft Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with the **Desktop development with C++** workload and Windows SDK.
+
+Open a new PowerShell window in the Pulse source directory:
+
+```powershell
+rustup update stable
+cargo run
+```
+
+For an optimised release build:
+
+```powershell
+cargo build --release
+.\target\release\pulse-player.exe
+```
+
+Alternatively, use `run.bat` or `build.bat`. The initial build requires internet access to download dependencies.
+
+Windows x86_64 builds are provided through GitHub Actions. Pulse supports native Windows media controls (SMTC). The update checker requires `curl.exe`, included with modern Windows versions.
+
+## Linux quick start (x86_64)
+
+### Prebuilt executable
+
+Download `pulse-player` from the [latest release](https://github.com/AlexBartles/Pulse-Music-Player/releases/latest), then open a terminal in the download directory:
+
+```bash
+chmod +x pulse-player
+./pulse-player
+```
+
+### Build from source (Debian/Ubuntu)
+
+Install the build dependencies:
+
+```bash
+sudo apt update
+sudo apt install build-essential pkg-config libasound2-dev libudev-dev libgl1-mesa-dev \
+  libxkbcommon-dev libwayland-dev libx11-dev libxi-dev libxcursor-dev \
+  libxrandr-dev libdbus-1-dev libgtk-3-dev libayatana-appindicator3-dev libxdo-dev curl
+```
+
+Ensure an XDG desktop portal and a suitable backend for your desktop environment are installed for file dialogs. Install stable Rust from https://rustup.rs/, then open a terminal in the Pulse source directory:
+
+```bash
+cargo run
+```
+
+For an optimised release build:
+
+```bash
+cargo build --release
+./target/release/pulse-player
+```
+
+Linux x86_64 builds are provided through GitHub Actions. Desktop integration (including MPRIS) may vary by environment. `curl` is required for the update checker. macOS is not currently a release target.
 
 ## Using Pulse
 

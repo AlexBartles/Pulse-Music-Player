@@ -2,6 +2,7 @@
 mod audio;
 mod library;
 mod desktop;
+mod updates;
 
 use audio::Audio;
 use library::Track;
@@ -43,13 +44,13 @@ impl Theme {
 struct Playlist { name: String, tracks: Vec<PathBuf> }
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
-struct Settings { media_controls: bool, close_to_tray: bool, minimise_to_tray: bool, auto_resume: bool, theme: Theme, restore_playback: bool, last_track: Option<PathBuf>, last_position: f32, saved_queue: VecDeque<PathBuf>, mini_on_top: bool, playlists: Vec<Playlist>, favourites: HashSet<PathBuf>, dynamic_accent: bool, tracks: Vec<Track>, volume: f32, shuffle: bool, repeat: Repeat, accent: Accent, sort: Sort, descending: bool }
-impl Default for Settings { fn default() -> Self { Self { media_controls: true, close_to_tray: false, minimise_to_tray: false, auto_resume: false, theme: Theme::Dark, restore_playback: true, last_track: None, last_position: 0.0, saved_queue: VecDeque::new(), mini_on_top: false, playlists: Vec::new(), favourites: HashSet::new(), dynamic_accent: false, tracks: Vec::new(), volume: 0.65, shuffle: false, repeat: Repeat::Off, accent: Accent::default(), sort: Sort::default(), descending: false } } }
+struct Settings { auto_check_updates: bool, media_controls: bool, close_to_tray: bool, minimise_to_tray: bool, auto_resume: bool, theme: Theme, restore_playback: bool, last_track: Option<PathBuf>, last_position: f32, saved_queue: VecDeque<PathBuf>, mini_on_top: bool, playlists: Vec<Playlist>, favourites: HashSet<PathBuf>, dynamic_accent: bool, tracks: Vec<Track>, volume: f32, shuffle: bool, repeat: Repeat, accent: Accent, sort: Sort, descending: bool }
+impl Default for Settings { fn default() -> Self { Self { auto_check_updates: true, media_controls: true, close_to_tray: false, minimise_to_tray: false, auto_resume: false, theme: Theme::Dark, restore_playback: true, last_track: None, last_position: 0.0, saved_queue: VecDeque::new(), mini_on_top: false, playlists: Vec::new(), favourites: HashSet::new(), dynamic_accent: false, tracks: Vec::new(), volume: 0.65, shuffle: false, repeat: Repeat::Off, accent: Accent::default(), sort: Sort::default(), descending: false } } }
 fn config_path() -> PathBuf { dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("Pulse").join("library.json") }
 fn stamp(seconds: f32) -> String { let s = seconds.max(0.0) as u64; if s >= 3600 { format!("{}:{:02}:{:02}", s/3600, s/60%60, s%60) } else { format!("{}:{:02}", s/60, s%60) } }
 #[derive(PartialEq, Clone)]
 enum Page { Songs, Artists, Albums, Settings, Favourites, Playlists, Queue }
-struct Pulse { desktop: Option<desktop::Desktop>, hidden: bool, quitting: bool, mini: bool, normal_size: Vec2, last_checkpoint: Instant,
+struct Pulse { updates: updates::State, desktop: Option<desktop::Desktop>, hidden: bool, quitting: bool, mini: bool, normal_size: Vec2, last_checkpoint: Instant,
     queue: VecDeque<PathBuf>, playlist: Option<usize>, playlist_name: String, artwork_accent: Option<Accent>, album_covers: HashMap<PathBuf, Option<TextureHandle>>, cover_jobs: HashSet<PathBuf>, cover_tx: mpsc::Sender<(PathBuf, Option<image::RgbaImage>)>, cover_rx: Receiver<(PathBuf, Option<image::RgbaImage>)>,
     settings: Settings, audio: Audio, current: Option<usize>, selected: Option<usize>,
     cover: Option<TextureHandle>, search: String, page: Page, group: Option<String>,
@@ -63,7 +64,7 @@ impl Pulse {
         settings.volume = settings.volume.clamp(0.0, 1.0);
         let known = settings.tracks.iter().map(|t| t.path.clone()).collect();
         let (cover_tx, cover_rx) = mpsc::channel();
-        let mut app = Self { desktop: None, hidden: false, quitting: false, mini: false, normal_size: Vec2::new(1120.0,720.0), last_checkpoint: Instant::now(), queue: VecDeque::new(), playlist: None, playlist_name: String::new(), artwork_accent: None, album_covers: HashMap::new(), cover_jobs: HashSet::new(), cover_tx, cover_rx, settings, audio: Audio::new(), current: None, selected: None, cover: None, search: String::new(), page: Page::Songs, group: None, metadata: None, scan: None, pending: Vec::new(), known, status: String::new(), history: Vec::new(), seek_preview: None, dirty: false };
+        let mut app = Self { updates: updates::State::default(), desktop: None, hidden: false, quitting: false, mini: false, normal_size: Vec2::new(1120.0,720.0), last_checkpoint: Instant::now(), queue: VecDeque::new(), playlist: None, playlist_name: String::new(), artwork_accent: None, album_covers: HashMap::new(), cover_jobs: HashSet::new(), cover_tx, cover_rx, settings, audio: Audio::new(), current: None, selected: None, cover: None, search: String::new(), page: Page::Songs, group: None, metadata: None, scan: None, pending: Vec::new(), known, status: String::new(), history: Vec::new(), seek_preview: None, dirty: false };
         let missing: Vec<_> = app.settings.tracks.iter().enumerate().filter(|(_, t)| !t.number_checked).map(|(i,t)| (i,t.path.clone())).collect();
         if !missing.is_empty() {
             let (tx, rx) = mpsc::channel();
@@ -88,6 +89,7 @@ impl Pulse {
                 }
             }
         }
+        if app.settings.auto_check_updates { app.updates.start(&cc.egui_ctx); }
         app.enqueue(std::env::args_os().skip(1).map(PathBuf::from).collect());
         app
     }
@@ -275,6 +277,7 @@ impl Pulse {
 }
 impl eframe::App for Pulse {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.updates.poll();
         if self.desktop.is_none() { self.desktop = Some(desktop::Desktop::new(ctx, _frame)); }
         let tray = self.desktop.as_ref().is_some_and(|d| d.has_tray());
         let commands = self.desktop.as_ref().map(|d| d.commands()).unwrap_or_default();
@@ -380,6 +383,7 @@ impl eframe::App for Pulse {
             if ui.add(egui::Button::new(RichText::new("+ Add files").color(accent.color())).fill(high)).clicked() { if let Some(paths) = rfd::FileDialog::new().add_filter("Music", &["mp3","flac","wav","ogg","m4a","aac","mp4","aiff","aif"]).pick_files() { self.enqueue(paths); } }
 
             ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| { ui.label(RichText::new(env!("CARGO_PKG_VERSION")).small().color(muted));
+                if matches!(&self.updates, updates::State::Available(_)) && ui.button("Update available").clicked() { self.page = Page::Settings; self.group = None; }
                 ui.add_enabled_ui(self.scan.is_none(), |ui| { ui.menu_button("Library actions", |ui| { if ui.button("Clear library (keep files)").clicked() { self.clear(); ui.close_menu(); } }); });
             });
         });
@@ -399,6 +403,10 @@ impl eframe::App for Pulse {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.heading(RichText::new("Settings").size(32.0));
                     ui.add_space(12.0);
+                    ui.heading("Updates");
+                    if ui.checkbox(&mut self.settings.auto_check_updates, "Check for updates on startup").changed() { self.dirty = true; }
+                    self.updates.ui(ui);
+                    ui.separator();
                     ui.heading("Appearance");
                     let old_theme = self.settings.theme;
                     ui.horizontal(|ui| {
@@ -590,7 +598,7 @@ fn transport_icon(ui: &mut egui::Ui, accent: Accent, kind: &str, active: bool) -
     else if active || response.hovered() { p.rect_filled(r, 16.0, if active { accent.selected() } else { CONTAINER }); }
     let color = if main { accent.on_primary() } else if active { accent.color() } else { ui.visuals().widgets.inactive.fg_stroke.color };
     let pt = |x: f32, y: f32| c + Vec2::new(x,y);
-    let line = |a: (f32,f32), b: (f32,f32)| { p.line_segment([pt(a.0,a.1),pt(b.0,b.1)], egui::Stroke::new(1.8,color)); };
+    let line = |a: (f32,f32), b: (f32,f32)| { p.line_segment([pt(a.0,a.1),pt(b.0,b.1)], egui::Stroke::new(1.8_f32,color)); };
     let triangle = |dir: f32, offset: f32| { p.add(egui::Shape::convex_polygon(vec![pt(offset-5.0*dir,-7.0),pt(offset-5.0*dir,7.0),pt(offset+6.0*dir,0.0)],color,egui::Stroke::NONE)); };
     match kind {
         "play" => triangle(1.0,1.0),
