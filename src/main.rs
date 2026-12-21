@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod audio;
 mod library;
+mod desktop;
 
 use audio::Audio;
 use library::Track;
@@ -42,13 +43,13 @@ impl Theme {
 struct Playlist { name: String, tracks: Vec<PathBuf> }
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
-struct Settings { theme: Theme, restore_playback: bool, last_track: Option<PathBuf>, last_position: f32, saved_queue: VecDeque<PathBuf>, mini_on_top: bool, playlists: Vec<Playlist>, favourites: HashSet<PathBuf>, dynamic_accent: bool, tracks: Vec<Track>, volume: f32, shuffle: bool, repeat: Repeat, accent: Accent, sort: Sort, descending: bool }
-impl Default for Settings { fn default() -> Self { Self { theme: Theme::Dark, restore_playback: true, last_track: None, last_position: 0.0, saved_queue: VecDeque::new(), mini_on_top: false, playlists: Vec::new(), favourites: HashSet::new(), dynamic_accent: false, tracks: Vec::new(), volume: 0.65, shuffle: false, repeat: Repeat::Off, accent: Accent::default(), sort: Sort::default(), descending: false } } }
+struct Settings { media_controls: bool, close_to_tray: bool, minimise_to_tray: bool, auto_resume: bool, theme: Theme, restore_playback: bool, last_track: Option<PathBuf>, last_position: f32, saved_queue: VecDeque<PathBuf>, mini_on_top: bool, playlists: Vec<Playlist>, favourites: HashSet<PathBuf>, dynamic_accent: bool, tracks: Vec<Track>, volume: f32, shuffle: bool, repeat: Repeat, accent: Accent, sort: Sort, descending: bool }
+impl Default for Settings { fn default() -> Self { Self { media_controls: true, close_to_tray: false, minimise_to_tray: false, auto_resume: false, theme: Theme::Dark, restore_playback: true, last_track: None, last_position: 0.0, saved_queue: VecDeque::new(), mini_on_top: false, playlists: Vec::new(), favourites: HashSet::new(), dynamic_accent: false, tracks: Vec::new(), volume: 0.65, shuffle: false, repeat: Repeat::Off, accent: Accent::default(), sort: Sort::default(), descending: false } } }
 fn config_path() -> PathBuf { dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("Pulse").join("library.json") }
 fn stamp(seconds: f32) -> String { let s = seconds.max(0.0) as u64; if s >= 3600 { format!("{}:{:02}:{:02}", s/3600, s/60%60, s%60) } else { format!("{}:{:02}", s/60, s%60) } }
 #[derive(PartialEq, Clone)]
 enum Page { Songs, Artists, Albums, Settings, Favourites, Playlists, Queue }
-struct Pulse { mini: bool, normal_size: Vec2, last_checkpoint: Instant,
+struct Pulse { desktop: Option<desktop::Desktop>, hidden: bool, quitting: bool, mini: bool, normal_size: Vec2, last_checkpoint: Instant,
     queue: VecDeque<PathBuf>, playlist: Option<usize>, playlist_name: String, artwork_accent: Option<Accent>, album_covers: HashMap<PathBuf, Option<TextureHandle>>, cover_jobs: HashSet<PathBuf>, cover_tx: mpsc::Sender<(PathBuf, Option<image::RgbaImage>)>, cover_rx: Receiver<(PathBuf, Option<image::RgbaImage>)>,
     settings: Settings, audio: Audio, current: Option<usize>, selected: Option<usize>,
     cover: Option<TextureHandle>, search: String, page: Page, group: Option<String>,
@@ -62,7 +63,7 @@ impl Pulse {
         settings.volume = settings.volume.clamp(0.0, 1.0);
         let known = settings.tracks.iter().map(|t| t.path.clone()).collect();
         let (cover_tx, cover_rx) = mpsc::channel();
-        let mut app = Self { mini: false, normal_size: Vec2::new(1120.0,720.0), last_checkpoint: Instant::now(), queue: VecDeque::new(), playlist: None, playlist_name: String::new(), artwork_accent: None, album_covers: HashMap::new(), cover_jobs: HashSet::new(), cover_tx, cover_rx, settings, audio: Audio::new(), current: None, selected: None, cover: None, search: String::new(), page: Page::Songs, group: None, metadata: None, scan: None, pending: Vec::new(), known, status: String::new(), history: Vec::new(), seek_preview: None, dirty: false };
+        let mut app = Self { desktop: None, hidden: false, quitting: false, mini: false, normal_size: Vec2::new(1120.0,720.0), last_checkpoint: Instant::now(), queue: VecDeque::new(), playlist: None, playlist_name: String::new(), artwork_accent: None, album_covers: HashMap::new(), cover_jobs: HashSet::new(), cover_tx, cover_rx, settings, audio: Audio::new(), current: None, selected: None, cover: None, search: String::new(), page: Page::Songs, group: None, metadata: None, scan: None, pending: Vec::new(), known, status: String::new(), history: Vec::new(), seek_preview: None, dirty: false };
         let missing: Vec<_> = app.settings.tracks.iter().enumerate().filter(|(_, t)| !t.number_checked).map(|(i,t)| (i,t.path.clone())).collect();
         if !missing.is_empty() {
             let (tx, rx) = mpsc::channel();
@@ -80,7 +81,7 @@ impl Pulse {
                 let position = app.settings.last_position;
                 app.play(i, &cc.egui_ctx, false);
                 if app.audio.loaded() {
-                    app.audio.pause();
+                    if !app.settings.auto_resume { app.audio.pause(); }
                     if position.is_finite() && position > 0.0 && position < app.audio.duration {
                         if let Err(e) = app.audio.seek(position) { app.status = format!("Restore seek failed: {e}"); }
                     }
@@ -274,6 +275,36 @@ impl Pulse {
 }
 impl eframe::App for Pulse {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.desktop.is_none() { self.desktop = Some(desktop::Desktop::new(ctx, _frame)); }
+        let tray = self.desktop.as_ref().is_some_and(|d| d.has_tray());
+        let commands = self.desktop.as_ref().map(|d| d.commands()).unwrap_or_default();
+        for command in commands {
+            use desktop::Command::*;
+            let command = match command {
+                Media(c) => { if !self.settings.media_controls { continue; } match c { desktop::MediaCommand::Toggle => Toggle, desktop::MediaCommand::Play => Play, desktop::MediaCommand::Pause => Pause, desktop::MediaCommand::Next => Next, desktop::MediaCommand::Previous => Previous, desktop::MediaCommand::Stop => Stop, desktop::MediaCommand::Seek(p) => Seek(p) } }, other => other
+            };
+            match command {
+                Media(_) => unreachable!(),
+                Show => { self.hidden = false; ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true)); ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false)); ctx.send_viewport_cmd(egui::ViewportCommand::Focus); }
+                Quit => { self.quitting = true; self.save(); ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
+                Toggle => self.toggle(ctx),
+                Play => { if !self.audio.playing() { self.toggle(ctx); } }
+                Pause => self.audio.pause(),
+                Next => self.next(ctx, false), Previous => self.previous(ctx),
+                Stop => { self.audio.pause(); let _ = self.audio.seek(0.0); }
+                Seek(p) => { if p.is_finite() { let _ = self.audio.seek(p.clamp(0.0,self.audio.duration.max(0.0))); } }
+            }
+        }
+        if tray && !self.quitting {
+            let close = ctx.input(|i| i.viewport().close_requested());
+            let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+            if close && self.settings.close_to_tray { ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose); }
+            if (close && self.settings.close_to_tray) || (minimized && self.settings.minimise_to_tray && !self.hidden) {
+                self.hidden = true; self.save(); ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            }
+        }
+        if let Some(d) = &mut self.desktop { d.publish(self.current.filter(|_| self.audio.loaded()).and_then(|i| self.settings.tracks.get(i)), self.audio.playing(), self.audio.position(), self.audio.duration, self.settings.media_controls); }
+        ctx.request_repaint_after(Duration::from_millis(150));
         while let Ok((path, image)) = self.cover_rx.try_recv() {
             self.cover_jobs.remove(&path);
             let texture = image.map(|img| ctx.load_texture("album-grid", egui::ColorImage::from_rgba_unmultiplied([img.width() as usize,img.height() as usize], img.as_raw()), egui::TextureOptions::LINEAR));
@@ -378,7 +409,20 @@ impl eframe::App for Pulse {
                     if old_theme != self.settings.theme { self.dirty = true; ctx.request_repaint(); }
                     if ui.checkbox(&mut self.settings.restore_playback, "Restore last track, position and queue").changed() { self.dirty = true; }
                     if ui.checkbox(&mut self.settings.mini_on_top, "Keep mini-player above other windows").changed() { self.dirty = true; }
-                    ui.label("Material 3 accent colour");
+                    ui.separator(); ui.heading("Desktop integration");
+                    if ui.checkbox(&mut self.settings.media_controls, "Enable system media controls").changed() { self.dirty = true; }
+                    if ui.checkbox(&mut self.settings.auto_resume, "Automatically resume playback on startup").changed() { self.dirty = true; }
+                    if ui.add_enabled(tray, egui::Checkbox::new(&mut self.settings.close_to_tray, "Close to system tray")).changed() { self.dirty = true; }
+                    if ui.add_enabled(tray, egui::Checkbox::new(&mut self.settings.minimise_to_tray, "Minimise to system tray")).changed() { self.dirty = true; }
+                    if let Some(d) = &self.desktop {
+                        ui.collapsing("Media integration diagnostics", |ui| {
+                            ui.label(if cfg!(windows) { "Backend: Native Windows SMTC" } else { "Backend: Souvlaki" });
+                            ui.label(d.media_error.as_deref().unwrap_or("No media API errors reported"));
+                            if let Some(e) = &d.tray_error { ui.label(format!("System tray: {e}")); }
+                            if ui.button("Copy diagnostics").clicked() { ui.ctx().copy_text(format!("Media: {:?}\nTray: {:?}", d.media_error, d.tray_error)); }
+                        });
+                    }
+                    ui.separator(); ui.label("Material 3 accent colour");
                     if ui.checkbox(&mut self.settings.dynamic_accent, "Use album artwork colours").changed() { self.dirty = true; ctx.request_repaint(); }
                     ui.horizontal_wrapped(|ui| {
                         for choice in Accent::ALL {
@@ -559,6 +603,7 @@ fn transport_icon(ui: &mut egui::Ui, accent: Accent, kind: &str, active: bool) -
     response
 }
 fn main() -> eframe::Result<()> {
-    let options = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_inner_size([1120.0, 720.0]).with_min_inner_size([850.0, 540.0]), ..Default::default() };
+    desktop::register_app_identity();
+    let options = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_icon(egui::IconData { rgba: desktop::icon_rgba(), width: 64, height: 64 }).with_inner_size([1120.0, 720.0]).with_min_inner_size([850.0, 540.0]), ..Default::default() };
     eframe::run_native("Pulse Music", options, Box::new(|cc| Ok(Box::new(Pulse::new(cc)))))
 }
