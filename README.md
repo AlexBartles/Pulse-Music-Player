@@ -1,6 +1,6 @@
 # Pulse Music Player
 
-A local-file desktop music player written in Rust. Native egui/OpenGL interface. The source has not been compiled.
+A local-file desktop music player written in Rust. Native egui/OpenGL interface. Available for Windows and Linux, with local playback, playlists, an equaliser, crossfade and optional Discord Rich Presence.
 
 ## Windows quick start (x86_64)
 
@@ -34,7 +34,7 @@ cargo build --release
 
 Alternatively, use `run.bat` or `build.bat`. The initial build requires internet access to download dependencies.
 
-Windows x86_64 builds are provided through GitHub Actions. Pulse supports native Windows media controls (SMTC). The update checker requires `curl.exe`, included with modern Windows versions.
+Windows x86_64 builds are provided through GitHub Actions. Pulse supports native Windows media controls (SMTC). The update checker and online artwork lookup require `curl.exe`, included with modern Windows versions.
 
 ## Linux quick start (x86_64)
 
@@ -46,6 +46,18 @@ Download `pulse-player` from the [latest release](https://github.com/AlexBartles
 chmod +x pulse-player
 ./pulse-player
 ```
+
+### Wayland and X11/XWayland
+
+Native Wayland is preferred on Wayland desktops. X11 remains supported on X11 desktops and can be explicitly selected on Wayland desktops with XWayland installed.
+
+If Pulse has windowing or rendering issues (including on Arch Linux), try:
+
+```bash
+PULSE_FORCE_X11=1 ./pulse-player
+```
+
+For a source build, use `PULSE_FORCE_X11=1 cargo run`. The override requires an available X11 display (`DISPLAY`). Both backends are included in the same executable. On Arch Linux, install `xorg-xwayland` if your Wayland session does not already provide it. The prebuilt binary is built on Ubuntu; compatibility may vary by distribution.
 
 ### Build from source (Debian/Ubuntu)
 
@@ -71,7 +83,7 @@ cargo build --release
 ./target/release/pulse-player
 ```
 
-Linux x86_64 builds are provided through GitHub Actions. Desktop integration (including MPRIS) may vary by environment. `curl` is required for the update checker. macOS is not currently a release target.
+Linux x86_64 builds are provided through GitHub Actions. Desktop integration (including MPRIS) may vary by environment. `curl` is required for the update checker and online artwork lookup. macOS is not currently a release target.
 
 ## Using Pulse
 
@@ -80,7 +92,21 @@ Linux x86_64 builds are provided through GitHub Actions. Desktop integration (in
 - Double-click a song or click its play button. Space toggles playback outside text fields.
 - Playback follows the full library alphabetically by artist, album, then song (not just the current filter). Shuffle randomly chooses a different track; Repeat One repeats automatically, Repeat All wraps. Previous restarts a track after 3 seconds or uses playback history.
 - Drag the seek slider to jump; seeking depends on the codec and file. Some files may not report a duration.
-- Album art uses embedded art or conventional cover/folder filenames in the same directory.
+- Album art uses embedded art or conventional cover/folder filenames in the same directory first. Optional online artwork fills missing covers.
+- Create playlists and favourites, manage the playback queue, and view listening statistics and smart playlists (Recently Played, Most Played and Recently Added).
+- Use the mini-player, theme and accent settings, and optional system tray controls.
+
+## Audio and integrations
+
+- **Equaliser:** Settings → Audio equaliser. Ten frequency bands, adjustable gain and built-in presets, with automatic headroom reduction.
+- **Crossfade:** Settings → Playback transitions. Enable smooth automatic transitions between songs and choose a duration of 1–12 seconds. Manual skips remain immediate.
+- **Discord Rich Presence:** Settings → Discord Rich Presence. Enable sharing the current song, artist, album, artwork and playback progress. Requires the Discord desktop client and activity sharing enabled in Discord. No application ID, bot token or account login is needed in Pulse. Updates may take up to 15 seconds during rapid track changes. Pausing clears presence.
+- **Online artwork:** Settings → Album artwork → Automatically find missing album artwork. Searches Apple Music, Deezer and MusicBrainz/Cover Art Archive, caches higher-resolution artwork locally and preserves existing local covers. Discord uses the same catalogue lookup and falls back to the Pulse logo if no reliable match is available.
+- Crossfade, Discord sharing and online artwork are disabled by default. Discord sharing can search public catalogues even when in-app online artwork is disabled. These lookups send song metadata to external providers; local audio and embedded images are not uploaded. No Pulse-hosted server is required.
+- Automatic update checking checks stable releases without forcing an update.
+
+## Library and formats
+
 - Settings and the library are saved to `%APPDATA%\Pulse\library.json` on Windows (OS config directory on Linux/macOS). Files are never modified or deleted. Clear library only forgets references. Moving files requires clearing/reimporting in this prototype.
 - Supports MP3, FLAC, PCM WAV, Vorbis OGG, AAC/M4A, ALAC and AIFF through Symphonia when the underlying codec/container is supported. DRM-protected tracks and Opus are not supported by this configuration.
 
@@ -89,7 +115,9 @@ Linux x86_64 builds are provided through GitHub Actions. Desktop integration (in
 - `src/main.rs` — desktop UI, transport controls, library state and JSON persistence
 - `src/audio.rs` — native output and playback controls
 - `src/library.rs` — recursive scanning, metadata and artwork
+- `src/equalizer.rs` — audio equaliser
+- `src/discord.rs` — Discord IPC and online artwork lookup/cache
 
 ## Known limits / next steps
 
-No playlists, media keys, output-device switching, gapless playback, tag editing, streaming, installer, or tested performance measurements yet. File dialogs and loading artwork may briefly block the UI. Large libraries may benefit from indexing rather than sorting on repaint. A track with an unsupported codec is reported in the status line. No music or external services are included.
+Pulse plays local files, not streaming services. Gapless playback, tag editing, output-device switching and an installer are not currently provided. Artwork matching is best-effort and Discord cannot directly display locally embedded images. Desktop integration varies by environment; native Wayland compatibility is not guaranteed on every compositor. Unsupported codecs are reported in the status line.

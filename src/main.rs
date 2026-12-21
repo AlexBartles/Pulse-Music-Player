@@ -4,6 +4,7 @@ mod equalizer;
 mod library;
 mod desktop;
 mod updates;
+mod discord;
 
 use audio::Audio;
 use library::Track;
@@ -49,13 +50,13 @@ struct Listening { plays: u64, seconds: f64, last_played: u64 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
-struct Settings { equalizer: equalizer::Config, listening: HashMap<PathBuf, Listening>, auto_check_updates: bool, media_controls: bool, close_to_tray: bool, minimise_to_tray: bool, auto_resume: bool, theme: Theme, restore_playback: bool, last_track: Option<PathBuf>, last_position: f32, saved_queue: VecDeque<PathBuf>, mini_on_top: bool, playlists: Vec<Playlist>, favourites: HashSet<PathBuf>, dynamic_accent: bool, tracks: Vec<Track>, volume: f32, shuffle: bool, repeat: Repeat, accent: Accent, sort: Sort, descending: bool }
-impl Default for Settings { fn default() -> Self { Self { equalizer: equalizer::Config::default(), listening: HashMap::new(), auto_check_updates: true, media_controls: true, close_to_tray: false, minimise_to_tray: false, auto_resume: false, theme: Theme::Dark, restore_playback: true, last_track: None, last_position: 0.0, saved_queue: VecDeque::new(), mini_on_top: false, playlists: Vec::new(), favourites: HashSet::new(), dynamic_accent: false, tracks: Vec::new(), volume: 0.65, shuffle: false, repeat: Repeat::Off, accent: Accent::default(), sort: Sort::default(), descending: false } } }
+struct Settings { online_artwork: bool, discord_enabled: bool, crossfade: bool, crossfade_seconds: f32, equalizer: equalizer::Config, listening: HashMap<PathBuf, Listening>, auto_check_updates: bool, media_controls: bool, close_to_tray: bool, minimise_to_tray: bool, auto_resume: bool, theme: Theme, restore_playback: bool, last_track: Option<PathBuf>, last_position: f32, saved_queue: VecDeque<PathBuf>, mini_on_top: bool, playlists: Vec<Playlist>, favourites: HashSet<PathBuf>, dynamic_accent: bool, tracks: Vec<Track>, volume: f32, shuffle: bool, repeat: Repeat, accent: Accent, sort: Sort, descending: bool }
+impl Default for Settings { fn default() -> Self { Self { online_artwork: false, discord_enabled: false, crossfade: false, crossfade_seconds: 8.0, equalizer: equalizer::Config::default(), listening: HashMap::new(), auto_check_updates: true, media_controls: true, close_to_tray: false, minimise_to_tray: false, auto_resume: false, theme: Theme::Dark, restore_playback: true, last_track: None, last_position: 0.0, saved_queue: VecDeque::new(), mini_on_top: false, playlists: Vec::new(), favourites: HashSet::new(), dynamic_accent: false, tracks: Vec::new(), volume: 0.65, shuffle: false, repeat: Repeat::Off, accent: Accent::default(), sort: Sort::default(), descending: false } } }
 fn config_path() -> PathBuf { dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("Pulse").join("library.json") }
 fn stamp(seconds: f32) -> String { let s = seconds.max(0.0) as u64; if s >= 3600 { format!("{}:{:02}:{:02}", s/3600, s/60%60, s%60) } else { format!("{}:{:02}", s/60, s%60) } }
 #[derive(PartialEq, Clone)]
 enum Page { Songs, Artists, Albums, Settings, Favourites, Playlists, Queue, Recent, MostPlayed, Added, Statistics }
-struct Pulse { listen_tick: Instant, session_seconds: f64, session_counted: bool, stats_pending: bool, reset_stats: bool, updates: updates::State, desktop: Option<desktop::Desktop>, hidden: bool, quitting: bool, mini: bool, normal_size: Vec2, last_checkpoint: Instant,
+struct Pulse { discord: discord::Presence, listen_tick: Instant, session_seconds: f64, session_counted: bool, stats_pending: bool, reset_stats: bool, updates: updates::State, desktop: Option<desktop::Desktop>, hidden: bool, quitting: bool, mini: bool, normal_size: Vec2, last_checkpoint: Instant,
     queue: VecDeque<PathBuf>, playlist: Option<usize>, playlist_name: String, artwork_accent: Option<Accent>, album_covers: HashMap<PathBuf, Option<TextureHandle>>, cover_jobs: HashSet<PathBuf>, cover_tx: mpsc::Sender<(PathBuf, Option<image::RgbaImage>)>, cover_rx: Receiver<(PathBuf, Option<image::RgbaImage>)>,
     settings: Settings, audio: Audio, current: Option<usize>, selected: Option<usize>,
     cover: Option<TextureHandle>, search: String, page: Page, group: Option<String>,
@@ -68,9 +69,10 @@ impl Pulse {
         Self::apply_style(&cc.egui_ctx, settings.accent, settings.theme.light(&cc.egui_ctx));
         settings.volume = settings.volume.clamp(0.0, 1.0);
         settings.equalizer.sanitize();
+        settings.crossfade_seconds = if settings.crossfade_seconds.is_finite() { settings.crossfade_seconds.clamp(1.0, 12.0) } else { 8.0 };
         let known = settings.tracks.iter().map(|t| t.path.clone()).collect();
         let (cover_tx, cover_rx) = mpsc::channel();
-        let mut app = Self { listen_tick: Instant::now(), session_seconds: 0.0, session_counted: false, stats_pending: false, reset_stats: false, updates: updates::State::default(), desktop: None, hidden: false, quitting: false, mini: false, normal_size: Vec2::new(1280.0,820.0), last_checkpoint: Instant::now(), queue: VecDeque::new(), playlist: None, playlist_name: String::new(), artwork_accent: None, album_covers: HashMap::new(), cover_jobs: HashSet::new(), cover_tx, cover_rx, settings, audio: Audio::new(), current: None, selected: None, cover: None, search: String::new(), page: Page::Songs, group: None, metadata: None, scan: None, pending: Vec::new(), known, status: String::new(), history: Vec::new(), seek_preview: None, dirty: false };
+        let mut app = Self { discord: discord::Presence::default(), listen_tick: Instant::now(), session_seconds: 0.0, session_counted: false, stats_pending: false, reset_stats: false, updates: updates::State::default(), desktop: None, hidden: false, quitting: false, mini: false, normal_size: Vec2::new(1280.0,820.0), last_checkpoint: Instant::now(), queue: VecDeque::new(), playlist: None, playlist_name: String::new(), artwork_accent: None, album_covers: HashMap::new(), cover_jobs: HashSet::new(), cover_tx, cover_rx, settings, audio: Audio::new(), current: None, selected: None, cover: None, search: String::new(), page: Page::Songs, group: None, metadata: None, scan: None, pending: Vec::new(), known, status: String::new(), history: Vec::new(), seek_preview: None, dirty: false };
         app.audio.equalizer.set(app.settings.equalizer);
         let missing: Vec<_> = app.settings.tracks.iter().enumerate().filter(|(_, t)| !t.number_checked).map(|(i,t)| (i,t.path.clone())).collect();
         if !missing.is_empty() {
@@ -186,8 +188,11 @@ impl Pulse {
         if finished { self.scan = None; self.status = format!("{} tracks in your library", self.settings.tracks.len()); self.save(); self.enqueue(Vec::new()); }
     }
     fn play(&mut self, index: usize, ctx: &egui::Context, remember: bool) {
+        self.play_transition(index, ctx, remember, 0.0);
+    }
+    fn play_transition(&mut self, index: usize, ctx: &egui::Context, remember: bool, fade: f32) {
         let Some(track) = self.settings.tracks.get(index) else { return; };
-        match self.audio.load(&track.path, self.settings.volume, track.seconds) {
+        match self.audio.load_transition(&track.path, self.settings.volume, track.seconds, fade) {
             Ok(()) => {
                 if remember { if let Some(old) = self.current { if old != index { self.history.push(old); } } }
                 self.session_seconds = 0.0; self.session_counted = false;
@@ -278,11 +283,14 @@ impl Pulse {
         indices
     }
     fn next(&mut self, ctx: &egui::Context, automatic: bool) {
+        self.next_transition(ctx, automatic, 0.0);
+    }
+    fn next_transition(&mut self, ctx: &egui::Context, automatic: bool, fade: f32) {
         let n = self.settings.tracks.len(); if n == 0 { return; }
         if !(automatic && self.settings.repeat == Repeat::One && self.current.is_some()) {
             while let Some(path) = self.queue.pop_front() {
                 if let Some(i) = self.settings.tracks.iter().position(|t| t.path == path) {
-                    if automatic { self.audio.stop(); } self.play(i, ctx, true); return;
+                    if automatic && fade == 0.0 { self.audio.stop(); } self.play_transition(i, ctx, true, fade); return;
                 }
             }
         }
@@ -293,8 +301,8 @@ impl Pulse {
             Some(i) if self.settings.shuffle && n > 1 => { let r = rand::random_range(0..n-1); Some(if r >= i { r+1 } else { r }) },
             Some(i) => { let pos = order.iter().position(|&j| j == i).unwrap_or(0); order.get(pos+1).copied().or_else(|| if !automatic || self.settings.repeat == Repeat::All { order.first().copied() } else { None }) },
         };
-        if automatic { self.audio.stop(); }
-        if let Some(i) = next { self.play(i, ctx, true); }
+        if automatic && fade == 0.0 { self.audio.stop(); }
+        if let Some(i) = next { self.play_transition(i, ctx, true, fade); }
     }
     fn previous(&mut self, ctx: &egui::Context) {
         if self.audio.position() > 3.0 { if let Err(e) = self.audio.seek(0.0) { self.status = e; } return; }
@@ -305,8 +313,20 @@ impl Pulse {
 }
 impl eframe::App for Pulse {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.settings.online_artwork && self.cover.is_none() {
+            if let Some(track) = self.current.and_then(|i| self.settings.tracks.get(i)) {
+                if let Some(found) = discord::player_cover(track) {
+                    let img = &*found.image;
+                    self.artwork_accent = artwork_color(img);
+                    let color = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+                    self.cover = Some(ctx.load_texture("online-album-cover", color, egui::TextureOptions::LINEAR));
+                    ctx.request_repaint();
+                }
+            }
+        }
         self.sample_listening();
         self.updates.poll();
+        self.discord.publish(self.settings.discord_enabled, self.current.and_then(|i| self.settings.tracks.get(i)), self.audio.playing(), self.audio.position(), self.audio.duration);
         if self.desktop.is_none() { self.desktop = Some(desktop::Desktop::new(ctx, _frame)); }
         let tray = self.desktop.as_ref().is_some_and(|d| d.has_tray());
         let commands = self.desktop.as_ref().map(|d| d.commands()).unwrap_or_default();
@@ -337,7 +357,7 @@ impl eframe::App for Pulse {
             }
         }
         if let Some(d) = &mut self.desktop { d.publish(self.current.filter(|_| self.audio.loaded()).and_then(|i| self.settings.tracks.get(i)), self.audio.playing(), self.audio.position(), self.audio.duration, self.settings.media_controls); }
-        ctx.request_repaint_after(Duration::from_millis(150));
+        ctx.request_repaint_after(Duration::from_millis(if self.settings.crossfade { 30 } else { 150 }));
         while let Ok((path, image)) = self.cover_rx.try_recv() {
             self.cover_jobs.remove(&path);
             let texture = image.map(|img| ctx.load_texture("album-grid", egui::ColorImage::from_rgba_unmultiplied([img.width() as usize,img.height() as usize], img.as_raw()), egui::TextureOptions::LINEAR));
@@ -356,7 +376,13 @@ impl eframe::App for Pulse {
                 Err(TryRecvError::Empty) => {},
             }
         }
+        self.audio.tick_fade();
         if self.audio.ended() { self.next(ctx, true); }
+        else if self.settings.crossfade && self.settings.repeat != Repeat::One {
+            if let Some(fade) = self.audio.fade_due(self.settings.crossfade_seconds) {
+                self.next_transition(ctx, true, fade);
+            }
+        }
         let dropped = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect::<Vec<_>>());
         if !dropped.is_empty() { self.enqueue(dropped); }
         if !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Space)) { self.toggle(ctx); }
@@ -364,7 +390,7 @@ impl eframe::App for Pulse {
         if self.mini {
             self.mini_ui(ctx, accent);
             if self.dirty { self.save(); }
-            ctx.request_repaint_after(Duration::from_millis(150));
+            ctx.request_repaint_after(Duration::from_millis(if self.settings.crossfade { 30 } else { 150 }));
             return;
         }
         egui::TopBottomPanel::bottom("transport").frame(egui::Frame::new().fill(high).inner_margin(12)).exact_height(112.0).show(ctx, |ui| {
@@ -439,6 +465,23 @@ impl eframe::App for Pulse {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.heading(RichText::new("Settings").size(32.0));
                     ui.add_space(12.0);
+                    ui.heading("Album artwork");
+                    if ui.checkbox(&mut self.settings.online_artwork, "Automatically find missing album artwork").changed() { self.dirty = true; }
+                    ui.label("Searches public music catalogues using song metadata. Local artwork takes priority; music files are not modified.");
+                    ui.separator();
+                    ui.heading("Discord Rich Presence");
+                    if ui.checkbox(&mut self.settings.discord_enabled, "Share current song with Discord").changed() { self.dirty = true; }
+                    ui.label(self.discord.status());
+                    ui.label("Shares song, artist and album while playing. Searches public music catalogues for cover art using song metadata. Pausing clears presence. Requires Discord desktop.");
+                    ui.separator();
+                    ui.heading("Playback transitions");
+                    if ui.checkbox(&mut self.settings.crossfade, "Enable crossfade").changed() {
+                        if !self.settings.crossfade { self.audio.cancel_fade(); }
+                        self.dirty = true;
+                    }
+                    if ui.add_enabled(self.settings.crossfade, egui::Slider::new(&mut self.settings.crossfade_seconds, 1.0..=12.0).step_by(1.0).suffix(" s").text("Crossfade duration")).changed() { self.dirty = true; }
+                    ui.label("Automatic transitions only. Short tracks and Repeat One use normal playback.");
+                    ui.separator();
                     ui.heading("Audio equaliser");
                     let old_eq = self.settings.equalizer;
                     ui.checkbox(&mut self.settings.equalizer.enabled, "Enable equaliser");
@@ -687,7 +730,7 @@ impl eframe::App for Pulse {
             if let Some(i) = remove { self.remove_track(i); } else if let Some(i) = play { if self.current == Some(i) && self.audio.playing() { self.audio.toggle(); } else { self.play(i, ctx, true); } }
         });
         if self.dirty && self.scan.is_none() && !ctx.input(|i| i.pointer.any_down()) { self.save(); }
-        if self.metadata.is_some() || self.scan.is_some() || self.audio.loaded() { ctx.request_repaint_after(Duration::from_millis(150)); }
+        if self.metadata.is_some() || self.scan.is_some() || self.audio.loaded() { ctx.request_repaint_after(Duration::from_millis(if self.settings.crossfade { 30 } else { 150 })); }
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) { self.save(); }
 }
@@ -720,7 +763,21 @@ fn transport_icon(ui: &mut egui::Ui, accent: Accent, kind: &str, active: bool) -
     }
     response
 }
+#[cfg(target_os = "linux")]
+fn configure_linux_backend() {
+    // Keep native Wayland as the default; X11/XWayland is an explicit opt-in.
+    if std::env::var_os("PULSE_FORCE_X11").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return;
+    }
+    if std::env::var_os("DISPLAY").is_some_and(|display| !display.is_empty()) {
+        std::env::remove_var("WAYLAND_DISPLAY");
+        std::env::remove_var("WAYLAND_SOCKET");
+        std::env::set_var("GDK_BACKEND", "x11");
+    }
+}
 fn main() -> eframe::Result<()> {
+    #[cfg(target_os = "linux")]
+    configure_linux_backend();
     desktop::register_app_identity();
     let options = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_icon(egui::IconData { rgba: desktop::icon_rgba(), width: 64, height: 64 }).with_inner_size([1280.0, 820.0]).with_min_inner_size([850.0, 540.0]), ..Default::default() };
     eframe::run_native("Pulse Music", options, Box::new(|cc| Ok(Box::new(Pulse::new(cc)))))
