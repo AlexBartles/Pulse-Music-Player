@@ -136,7 +136,7 @@ fn connect() -> io::Result<Box<dyn Pipe>> {
         {
             let mut roots: Vec<std::path::PathBuf> = ["XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"].iter().filter_map(|k| std::env::var_os(k).map(std::path::PathBuf::from)).collect();
             roots.push("/tmp".into());
-            for root in roots { for sub in ["", "app/com.discordapp.Discord", "snap.discord"] {
+            for root in roots { for sub in ["", "app/com.discordapp.Discord", "app/dev.vencord.Vesktop", "app/io.github.spacingbat3.webcord", "snap.discord"] {
                 if let Ok(p) = std::os::unix::net::UnixStream::connect(root.join(sub).join(format!("discord-ipc-{i}"))) {
                     p.set_read_timeout(Some(Duration::from_secs(3)))?; p.set_write_timeout(Some(Duration::from_secs(3)))?; return Ok(Box::new(p));
                 }

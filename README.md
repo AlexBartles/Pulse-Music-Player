@@ -49,15 +49,15 @@ chmod +x pulse-player
 
 ### Wayland and X11/XWayland
 
-Native Wayland is preferred on Wayland desktops. X11 remains supported on X11 desktops and can be explicitly selected on Wayland desktops with XWayland installed.
+Native Wayland is supported and preferred by default on Wayland desktops (`app_id: pulse-player`, parented XDG Desktop Portal file dialogs, native StatusNotifierItem system tray over D-Bus without `libxdo` or GTK3, and background close-to-tray playback with window restoration). X11 remains supported on X11 desktops and can be explicitly selected on Wayland desktops with XWayland installed.
 
-If Pulse has windowing or rendering issues (including on Arch Linux), try:
+If Pulse has windowing or rendering issues on a particular compositor, try:
 
 ```bash
 PULSE_FORCE_X11=1 ./pulse-player
 ```
 
-For a source build, use `PULSE_FORCE_X11=1 cargo run`. The override requires an available X11 display (`DISPLAY`). Both backends are included in the same executable. On Arch Linux, install `xorg-xwayland` if your Wayland session does not already provide it. The prebuilt binary is built on Ubuntu; compatibility may vary by distribution.
+For a source build, use `PULSE_FORCE_X11=1 cargo run`. The override requires an available X11 display (`DISPLAY`). Both backends are included in the same executable. Note that Wayland protocols do not support client-requested minimise detection or always-on-top window levels, so those two options are disabled when running natively on Wayland.
 
 ### Build from source (Debian/Ubuntu)
 
@@ -67,7 +67,7 @@ Install the build dependencies:
 sudo apt update
 sudo apt install build-essential pkg-config libasound2-dev libudev-dev libgl1-mesa-dev \
   libxkbcommon-dev libwayland-dev libx11-dev libxi-dev libxcursor-dev \
-  libxrandr-dev libdbus-1-dev libgtk-3-dev libayatana-appindicator3-dev libxdo-dev curl
+  libxrandr-dev libdbus-1-dev curl
 ```
 
 Ensure an XDG desktop portal and a suitable backend for your desktop environment are installed for file dialogs. Install stable Rust from https://rustup.rs/, then open a terminal in the Pulse source directory:
@@ -89,7 +89,7 @@ Linux x86_64 builds are provided through GitHub Actions. Desktop integration (in
 
 - Add folder recursively imports supported audio files; Add files or drag and drop works too. Import adds references, not copies.
 - Search by song, artist or album. Artists/Albums provide grouped views.
-- Double-click a song or click its play button. Space toggles playback outside text fields.
+- Double-click a song or click its play button. Outside text fields: `Space` toggles playback, `M` mutes/unmutes, `Left`/`Right` seeks 5s, `Ctrl+F` focuses search, and `Esc` clears search or navigates back.
 - Playback follows the full library alphabetically by artist, album, then song (not just the current filter). Shuffle randomly chooses a different track; Repeat One repeats automatically, Repeat All wraps. Previous restarts a track after 3 seconds or uses playback history.
 - Drag the seek slider to jump; seeking depends on the codec and file. Some files may not report a duration.
 - Album art uses embedded art or conventional cover/folder filenames in the same directory first. Optional online artwork fills missing covers.
@@ -120,4 +120,4 @@ Linux x86_64 builds are provided through GitHub Actions. Desktop integration (in
 
 ## Known limits / next steps
 
-Pulse plays local files, not streaming services. Gapless playback, tag editing, output-device switching and an installer are not currently provided. Artwork matching is best-effort and Discord cannot directly display locally embedded images. Desktop integration varies by environment; native Wayland compatibility is not guaranteed on every compositor. Unsupported codecs are reported in the status line.
+Pulse plays local files, not streaming services. Gapless playback, tag editing, output-device switching and an installer are not currently provided. Artwork matching is best-effort and Discord cannot directly display locally embedded images. Desktop integration varies by environment; on native Wayland, minimise-to-tray and mini-player always-on-top are unavailable due to Wayland protocol limits. Unsupported codecs are reported in the status line.
