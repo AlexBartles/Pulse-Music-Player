@@ -17,10 +17,12 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 
 souvlaki = "0.8"
 raw-window-handle = "0.6"
-tray-icon = "0.19"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-gtk = "0.18"
+ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+tray-icon = { version = "0.19", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "=0.58.0", features = ["Foundation", "Media", "Storage", "Storage_Streams", "Win32_Foundation", "Win32_System_Com", "Win32_System_WinRT", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem"] }
