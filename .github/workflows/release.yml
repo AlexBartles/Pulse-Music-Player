@@ -106,19 +106,26 @@ jobs:
           ls -lh dist/
           file dist/pulse-player.exe dist/pulse-player
 
-      - name: Verify release tag
+      - name: Create or verify release tag
         run: |
-          if ! TAG_SHA=$(gh api "repos/$GH_REPO/commits/$TAG" --jq '.sha'); then
-            echo "::error::Tag $TAG does not exist or cannot be accessed."
-            exit 1
-          fi
+          if TAG_SHA=$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq '.object.sha' 2>/dev/null); then
+            TAG_SHA=$(gh api "repos/$GH_REPO/commits/$TAG" --jq '.sha')
 
-          echo "Tag commit:   $TAG_SHA"
-          echo "Build commit: $BUILD_SHA"
+            if [ "$TAG_SHA" != "$BUILD_SHA" ]; then
+              echo "::error::Existing tag points to a different commit."
+              exit 1
+            fi
 
-          if [ "$TAG_SHA" != "$BUILD_SHA" ]; then
-            echo "::error::Tag points to a different commit than the build."
-            exit 1
+            echo "Existing tag verified: $TAG"
+          else
+            echo "Creating tag $TAG at $BUILD_SHA"
+
+            gh api --method POST \
+              "repos/$GH_REPO/git/refs" \
+              -f ref="refs/tags/$TAG" \
+              -f sha="$BUILD_SHA"
+
+            echo "Tag created successfully."
           fi
 
       - name: Publish GitHub release
